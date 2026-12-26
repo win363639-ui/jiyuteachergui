@@ -10,6 +10,7 @@ import logging, logging.handlers
 from PIL import Image, ImageOps
 import io
 import subprocess
+import hashlib, json, ssl, urllib.request, urllib.error
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(APP_DIR, 'logs')
@@ -3998,6 +3999,7 @@ class ToolButton(tk.Frame):
         self._bg = C_TOOLBAR
         self._hover_bg = '#E7F2FC'
         self._active = False
+        self._locked = False
         self._width = width
         self.icon_label = tk.Label(self, image=make_icon(spec['icon'], 44),
                                    bg=C_TOOLBAR, bd=0)
@@ -4034,6 +4036,13 @@ class ToolButton(tk.Frame):
     def set_active(self, active):
         self._active = bool(active)
         self._set_bg('#DDEEFB' if self._active else self._bg)
+
+    def set_locked(self, locked):
+        self._locked = bool(locked)
+        try:
+            self.text_label.configure(fg='#9AA0A6' if self._locked else '#1F1F1F')
+        except Exception:
+            pass
 
     def _click(self, _e=None):
         self.app.on_tool_click(self.spec, False)
@@ -4506,6 +4515,11 @@ class TeacherGui:
         self.help_window = None
         self.response_window = None
         self.response_server = None
+        self.activation_window = None
+        self.activation_manager = ActivationManager()
+        self.activation_queue = queue.Queue()
+        self._activation_poll_id = None
+        self._activation_refreshing = False
         # 可在设置中调整的黑屏参数
         self.lock_input = True
         self.blackscreen_timeout = 10
@@ -4526,6 +4540,9 @@ class TeacherGui:
         self._setup_logging_bridge()
         self._start_engine()
         self._show_initial_state()
+        self._start_activation_verify()
+        self._apply_activation_state()
+        self._poll_activation_ui()
         self._poll_loop()
 
     # -------------------- 窗口 --------------------
@@ -4593,6 +4610,10 @@ class TeacherGui:
             self._bind_drag(w)
         right = tk.Frame(self.titlebar, bg=C_WHITE)
         right.pack(side='right', padx=(0, 2))
+        self.activation_label = tk.Label(right, text='未激活', bg=C_WHITE, fg='#B26A00',
+                                         font=FONTS.get('small'), cursor='hand2')
+        self.activation_label.pack(side='left', padx=(0, 10), pady=7)
+        self.activation_label.bind('<Button-1>', lambda e: self.open_activation_window())
         pill = tk.Frame(right, bg='#DEDEDE', padx=2, pady=1)
         pill.pack(side='left', padx=(0, 8), pady=6)
         self.sidebar_btn = self._pill_button(pill, 'chevron', self.toggle_sidebar)
@@ -5393,7 +5414,7 @@ class TeacherGui:
             self.show_tool_menu(spec)
             return
         dispatch = {
-            'broadcast': lambda: self.action_unsupported('屏幕广播'),
+            'broadcast': self.action_broadcast,
             'voice': lambda: self.action_unsupported('语音广播'),
             'cinema': lambda: self.action_unsupported('网络影院'),
             'video_live': lambda: self.action_unsupported('视频直播'),
@@ -5907,7 +5928,7 @@ class TeacherGui:
             pass
         for attr in ('monitor_window', 'remote_window', 'chat_window',
                      'group_window', 'settings_window', 'help_window',
-                     'response_window'):
+                     'response_window', 'activation_window'):
             w = getattr(self, attr, None)
             if w is not None:
                 try:
@@ -7049,6 +7070,11 @@ class HelpWindow(tk.Toplevel):
   连续观看画面：logs/teacher_remote_view/
   点击“打开日志目录”可直接打开。
 
+【软件激活】
+  标题栏右侧显示激活状态，点击可打开激活窗口。未激活时“屏幕广播”入口锁定；
+  激活后解锁屏幕广播入口，但屏幕广播协议本身仍按当前版本的实现情况为准。
+  激活服务器连接失败时，屏幕广播会保持禁用。
+
 【免责声明】
   本项目为独立第三方研究项目，与极域 / Mythware 官方无隶属、合作、授权或背书关系；
   相关商标、软件著作权与界面设计权归各自权利人所有。
@@ -7733,6 +7759,646 @@ def _gui_shutdown_response(self):
 
 TeacherGui.open_response_window = _gui_open_response_window
 TeacherGui._shutdown_response = _gui_shutdown_response
+
+
+# -------------------- 软件激活（后端激活 + 屏幕广播门禁） --------------------
+# 后端地址可通过环境变量 JIYU_ACTIVATION_URL 覆盖（用于本地测试）。
+ACTIVATION_API_BASE = os.environ.get('JIYU_ACTIVATION_URL', 'https://47.114.45.64:8443').rstrip('/')
+ACTIVATION_APP_VERSION = '1.0.0'
+ACTIVATION_STATE_DIR = os.path.join(os.path.expanduser('~'), '.jiyu_teacher_activation')
+ACTIVATION_STATE_FILE = os.path.join(ACTIVATION_STATE_DIR, 'state.json')
+ACTIVATION_FEATURE_SCREEN = 'screen_broadcast'
+ACTIVATION_CA_PEM = r'''-----BEGIN CERTIFICATE-----
+MIIFkzCCA3ugAwIBAgIUJ3vEWZAqyWiyAGr9iAJe6CewOQUwDQYJKoZIhvcNAQEL
+BQAwUTEsMCoGA1UEAwwjSmlZdSBUZWFjaGVyIEdVSSBBY3RpdmF0aW9uIFJvb3Qg
+Q0ExITAfBgNVBAoMGEppWXUgVGVhY2hlciBHVUkgUHJvamVjdDAeFw0yNjEyMjYw
+MzM5MjFaFw0zNjEyMjMwMzM5MjFaMFExLDAqBgNVBAMMI0ppWXUgVGVhY2hlciBH
+VUkgQWN0aXZhdGlvbiBSb290IENBMSEwHwYDVQQKDBhKaVl1IFRlYWNoZXIgR1VJ
+IFByb2plY3QwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC4i5XZuW9b
+oDvi48O58j+wH1OkdylzpT/CIGRI8/k+IDIjeWDilXCsX5pPpXg+Qq3pivqry6K1
+tVhTrNBHeOoFOMas/AIvkDbIAO1wnkdcLaAgjgXqisZP4b4UyRrj7hBxvk8VStnq
+Ux8HnQANiNIk+lKwC3Ix5sCbpPe3SQCg3L7Av22UtwZDRHoekgbtz7nE5p0dnWnq
+7TTQaXq8+3Xs4DEv5ul15YVyI6pDlebP/8YGS/y34sSZwcb99+q8vgpHqlbcajc1
+522cpPHVm3q4n9m/xajAgNboamXvLNJo7mxNb+gOZ2heMIZ/YRkHkoxSGATwz1IP
+pXBOlWEQ0LSxgfGsVwOB6grQyehJVj1jpMeU4NedqefWwIYXO1APBs2KQin+PUJ+
+SQqCMMrvVY92fAH6yAWQeayT6cSCzL338DI5zRVX5AeRsMPsru/4JcPESiBSpniy
+uu+2WYLzgoBBEwqGLXZ9VUzV5bs0hz3vgx8zDxkZcsN5DNofyzItuLJLRE7BSSRK
+2YjHbRZ+My7HaT//t+zzzR5y9f9emCh0MRmEVK0jshBIOOMOcwmbZWtg1avTadkK
+fqAlr/s4Lmt7vMeAuX6cBkH4rMRWuDxWFPVnGAGdIBr4e/yReWWLjjdyBLpyiCxt
+w6YsHWWGgyubspM6uBVhj1D4AfHG1sFUDQIDAQABo2MwYTAdBgNVHQ4EFgQU/9Gg
+VOeN/n5/MrSgJoudV+4a2VowHwYDVR0jBBgwFoAU/9GgVOeN/n5/MrSgJoudV+4a
+2VowDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQEL
+BQADggIBAH8atX/WnsSu48uoUzfDMRZJFNzCBTVX0KXxy107IYmmOIkgFfcyfODU
+qBu24DQ/wTHly/fbtrNS65U8JZLi1Y3l0hEjUHbMEsFR1cJIvwIZwbGd0H2UMB/G
+qlJj9TmWInwNxlXmw5rXiikDnB3a/lOCXBPneSvovluNHtUNJfd9uKkI156LZosk
+yqbrg8Wr2GcaminsZmBqsTSLLJUPSY8SbCXdPL9vH2KSjTXwTd4tGUUKov7r5q8n
+SMHL/emLq1fhX3IVufR/gan0VzkGggMDV8uaIcTyUIke8l6L3bZ1PpMf4QHuiEkc
+b0BR/eBtwxfJUhs7iQUohnsyb9AomvGPIOMTSkDCAQEcLlcIkFwFkzrmF5HoyX3N
+NjrrDr/IBrgPC6+6A5HtIvuMBsgmafmZpH9WfZckJEAI7Wthufqyq4ZsRLqRDOV6
+IAyOvXlkrDWiWRl3Jqp4cOBXeQAw3Ou8YxtcIN+IupV/wnWisC9TIePc62A00p0j
+tzE14JlTPi2GxLBlbPkRnIU4ZLDH+ujxeFQewBSuZVEneg4SXiVD1SommJne+n5d
+UJIVzFC6VZmd3LP2ZmLaZE/3wReI73BVrT2VufxPia1IXkRanET9+jBeJbnYHzuY
+dcGo0O7SSDZlCzkfShKEZbRgktLCY/YO3n9BVEebOyxjRdIDGIkN
+-----END CERTIFICATE-----
+'''
+
+
+def _activation_machine_guid():
+    """读取稳定的系统机器标识（不可用时返回空字符串）。"""
+    try:
+        if os.name == 'nt':
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                r'SOFTWARE\Microsoft\Cryptography') as key:
+                value, _typ = winreg.QueryValueEx(key, 'MachineGuid')
+                return str(value)
+        if sys.platform == 'darwin':
+            out = subprocess.check_output(
+                ['ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'], timeout=4)
+            if isinstance(out, bytes):
+                out = out.decode('utf-8', 'ignore')
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if m:
+                return m.group(1)
+        else:
+            for path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
+                try:
+                    with open(path, 'r', encoding='utf-8') as fh:
+                        value = fh.read().strip()
+                    if value:
+                        return value
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return ''
+
+
+def _activation_make_device_id():
+    guid = _activation_machine_guid()
+    parts = [
+        guid,
+        socket.gethostname(),
+        sys.platform,
+        format(uuid.getnode(), '012x'),
+    ]
+    return hashlib.sha256('|'.join(parts).encode('utf-8')).hexdigest()[:32].upper()
+
+
+class ActivationManager:
+    """管理激活凭证、设备码和在线验证。
+
+    注意：客户端只保存并发送服务端签发的 token，不自行信任本地缓存的激活结果；
+    屏幕广播必须在本进程启动后向激活服务器验证成功才会解锁。
+    """
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = 'unactivated'
+        self.message = '未激活'
+        self.token = None
+        self.features = []
+        self.verified = False
+        self.last_verified_at = None
+        self.license_expires_at = None
+        self.device_id = ''
+        self._ssl_ctx = None
+        self._load_state()
+
+    # ---------- 本地状态 ----------
+    def _load_state(self):
+        data = {}
+        try:
+            with open(ACTIVATION_STATE_FILE, 'r', encoding='utf-8') as fh:
+                data = json.load(fh)
+        except Exception:
+            data = {}
+        device_id = str(data.get('device_id') or '').strip()
+        if not device_id:
+            device_id = _activation_make_device_id()
+        self.device_id = device_id
+        self.token = (data.get('token') or '').strip() or None
+        self.last_verified_at = data.get('last_verified_at')
+        self.license_expires_at = data.get('license_expires_at')
+        if self.token:
+            self.state = 'unverified'
+            self.message = '尚未验证激活状态'
+        else:
+            self.state = 'unactivated'
+            self.message = '未激活'
+        self.verified = False
+        self.features = []
+        self._save_state_locked()
+
+    def _save_state_locked(self):
+        try:
+            os.makedirs(ACTIVATION_STATE_DIR, mode=0o700, exist_ok=True)
+            payload = {
+                'device_id': self.device_id,
+                'api_base': ACTIVATION_API_BASE,
+                'token': self.token or '',
+                'features': list(self.features),
+                'last_verified_at': self.last_verified_at,
+                'license_expires_at': self.license_expires_at,
+            }
+            tmp = ACTIVATION_STATE_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, ACTIVATION_STATE_FILE)
+        except Exception as e:
+            logger.warning('[激活] 保存本地激活状态失败：%s', e)
+
+    # ---------- HTTP ----------
+    def _ssl_context(self):
+        if self._ssl_ctx is None:
+            self._ssl_ctx = ssl.create_default_context(cadata=ACTIVATION_CA_PEM)
+        return self._ssl_ctx
+
+    def _request(self, path, payload, timeout=10):
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(
+            ACTIVATION_API_BASE + path,
+            data=body,
+            method='POST',
+            headers={
+                'Content-Type': 'application/json; charset=utf-8',
+                'Accept': 'application/json',
+                'User-Agent': 'JiYuTeacherGUI/' + ACTIVATION_APP_VERSION,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context()) as resp:
+                raw = resp.read().decode('utf-8', 'replace')
+                try:
+                    data = json.loads(raw) if raw else {}
+                except Exception:
+                    data = {}
+                return resp.status, data if isinstance(data, dict) else {}
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read().decode('utf-8', 'replace')
+                data = json.loads(raw) if raw else {}
+            except Exception:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            data.setdefault('ok', False)
+            data.setdefault('message', '激活服务器返回 HTTP %s' % e.code)
+            return e.code, data
+        except urllib.error.URLError as e:
+            reason = getattr(e, 'reason', e)
+            return None, {'ok': False, 'code': 'network_error',
+                          'message': '无法连接激活服务器：%s' % reason}
+        except Exception as e:
+            return None, {'ok': False, 'code': 'network_error',
+                          'message': '激活请求失败：%s' % e}
+
+    # ---------- 操作 ----------
+    def activate(self, license_key):
+        key = (license_key or '').strip()
+        if not key:
+            return {'ok': False, 'code': 'empty', 'message': '请输入激活码'}
+        status, data = self._request('/api/activate', {
+            'license_key': key,
+            'device_id': self.device_id,
+            'device_name': socket.gethostname(),
+            'app_version': ACTIVATION_APP_VERSION,
+        })
+        ok = bool(data.get('ok')) and status == 200
+        with self.lock:
+            if ok:
+                self.token = data.get('token') or None
+                self.features = list(data.get('features') or [])
+                self.verified = bool(self.token) and ACTIVATION_FEATURE_SCREEN in self.features
+                self.state = 'activated' if self.verified else 'invalid'
+                self.message = data.get('message') or '激活成功'
+                self.last_verified_at = datetime.datetime.now().isoformat(timespec='seconds')
+                lic = data.get('license') or {}
+                self.license_expires_at = lic.get('expires_at')
+                self._save_state_locked()
+                logger.info('[激活] 激活成功，设备码=%s…，功能=%s', self.device_id[:8], self.features)
+            else:
+                # 已经处于有效激活状态时，输入错误的新激活码不应把当前激活踢掉。
+                if not self.verified:
+                    self.verified = False
+                    self.features = []
+                    self.state = 'invalid'
+                self.message = data.get('message') or '激活失败'
+                logger.warning('[激活] 激活失败：%s', self.message)
+        return data
+
+    def verify(self):
+        with self.lock:
+            token = self.token
+            device_id = self.device_id
+        if not token:
+            with self.lock:
+                self.verified = False
+                self.features = []
+                self.state = 'unactivated'
+                self.message = '未激活'
+            return self.snapshot()
+        status, data = self._request('/api/verify', {'token': token, 'device_id': device_id})
+        ok = bool(data.get('ok')) and status == 200
+        with self.lock:
+            if ok:
+                self.features = list(data.get('features') or [])
+                self.verified = ACTIVATION_FEATURE_SCREEN in self.features
+                self.state = 'activated' if self.verified else 'invalid'
+                self.message = data.get('message') or '验证成功'
+                self.last_verified_at = datetime.datetime.now().isoformat(timespec='seconds')
+                lic = data.get('license') or {}
+                self.license_expires_at = lic.get('expires_at')
+                self._save_state_locked()
+                logger.info('[激活] 验证成功，功能=%s', self.features)
+            else:
+                self.verified = False
+                self.features = []
+                code = data.get('code') or ''
+                if code == 'network_error' or status is None:
+                    self.state = 'offline'
+                else:
+                    self.state = 'invalid'
+                self.message = data.get('message') or '激活验证失败'
+                logger.warning('[激活] 验证失败：%s', self.message)
+        return self.snapshot()
+
+    def verify_async(self, callback=None):
+        with self.lock:
+            if not self.token:
+                self.state = 'unactivated'
+                self.verified = False
+                self.features = []
+                self.message = '未激活'
+                snap = self._snapshot_locked()
+                start_thread = False
+            else:
+                self.state = 'unverified'
+                self.message = '正在验证激活状态…'
+                snap = None
+                start_thread = True
+            if start_thread:
+                threading.Thread(target=self._verify_worker, args=(callback,),
+                                 name='activation-verify', daemon=True).start()
+        if not start_thread and callback is not None:
+            try:
+                callback(snap)
+            except Exception:
+                pass
+
+    def _verify_worker(self, callback):
+        try:
+            snap = self.verify()
+        except Exception as e:
+            logger.error('[激活] 后台验证异常：%s', e, exc_info=True)
+            with self.lock:
+                self.state = 'offline'
+                self.verified = False
+                self.message = '验证失败：%s' % e
+                snap = self._snapshot_locked()
+        if callback is not None:
+            try:
+                callback(snap)
+            except Exception:
+                pass
+
+    # ---------- 状态 ----------
+    def _snapshot_locked(self):
+        label = {
+            'activated': '已激活',
+            'unverified': '验证中…',
+            'verifying': '验证中…',
+            'offline': '验证失败',
+            'invalid': '未激活',
+            'unactivated': '未激活',
+        }.get(self.state, '未激活')
+        return {
+            'state': self.state,
+            'verified': self.verified,
+            'features': list(self.features),
+            'message': self.message,
+            'label': label,
+            'device_id': self.device_id,
+            'token': self.token,
+            'last_verified_at': self.last_verified_at,
+            'license_expires_at': self.license_expires_at,
+            'api_base': ACTIVATION_API_BASE,
+        }
+
+    def snapshot(self):
+        with self.lock:
+            return self._snapshot_locked()
+
+    def feature_enabled(self, feature):
+        with self.lock:
+            return bool(self.verified and feature in self.features)
+
+
+class ActivationWindow(tk.Toplevel):
+    """软件激活窗口。激活后可解锁屏幕广播入口。"""
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.closed = False
+        self.busy = False
+        self.manager = app.activation_manager
+        self._pending = queue.Queue()
+        self._poll_id = None
+        self.configure(bg='#F0F0F0')
+        self.title('软件激活 - ' + APP_TITLE)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        try:
+            self.transient(app.root)
+        except Exception:
+            pass
+
+        header = tk.Frame(self, bg=C_WHITE)
+        header.pack(fill='x')
+        tk.Label(header, text='软件激活', bg=C_WHITE, fg='#2B4C6F',
+                 font=FONTS.get('heading')).pack(side='left', padx=16, pady=10)
+        tk.Label(header, text='激活后解锁“屏幕广播”入口', bg=C_WHITE, fg='#8A8F96',
+                 font=FONTS.get('small')).pack(side='left', pady=12)
+        tk.Frame(self, bg='#DDDDDD', height=1).pack(fill='x')
+
+        body = tk.Frame(self, bg=C_WHITE, highlightbackground='#D5D9DD',
+                        highlightthickness=1)
+        body.pack(fill='x', padx=14, pady=(12, 8))
+        pad = tk.Frame(body, bg=C_WHITE)
+        pad.pack(fill='x', padx=16, pady=14)
+        self.status_label = tk.Label(pad, text='', bg=C_WHITE, fg='#2B4C6F',
+                                     font=FONTS.get('body_b'), anchor='w', justify='left')
+        self.status_label.pack(fill='x', pady=(0, 10))
+
+        row = tk.Frame(pad, bg=C_WHITE)
+        row.pack(fill='x', pady=3)
+        tk.Label(row, text='设备码：', bg=C_WHITE, font=FONTS.get('body')).pack(side='left')
+        self.device_var = tk.StringVar(value=self.manager.device_id)
+        self.device_entry = tk.Entry(row, textvariable=self.device_var, font=FONTS.get('text'),
+                                     state='readonly', readonlybackground='#F7F9FB', bd=0)
+        self.device_entry.configure(relief='flat', highlightthickness=1,
+                                    highlightbackground='#D5D9DD')
+        self.device_entry.pack(side='left', fill='x', expand=True, padx=(4, 8), ipady=3)
+        HoverButton(row, text='复制', font=FONTS.get('body'), bg='#F7FBF8',
+                    hover_bg='#E2F4E8', fg='#2E7D4F', padx=10, pady=3,
+                    border_color='#9CCFB0', command=self._copy_device).pack(side='left')
+
+        row = tk.Frame(pad, bg=C_WHITE)
+        row.pack(fill='x', pady=(10, 3))
+        tk.Label(row, text='激活码：', bg=C_WHITE, font=FONTS.get('body')).pack(side='left')
+        self.key_var = tk.StringVar()
+        self.key_entry = tk.Entry(row, textvariable=self.key_var, font=FONTS.get('text'))
+        _style_entry(self.key_entry)
+        self.key_entry.pack(side='left', fill='x', expand=True, padx=(4, 0), ipady=3)
+        self.key_entry.bind('<Return>', lambda e: self._start_activate())
+
+        self.message_label = tk.Label(self, text='', bg='#F0F0F0', fg='#777777',
+                                      font=FONTS.get('small'), anchor='w', justify='left',
+                                      wraplength=540)
+        self.message_label.pack(fill='x', padx=16, pady=(0, 4))
+        note = ('激活码由管理员提供，每台设备首次激活后会绑定。激活需要连接激活服务器；'
+                '屏幕广播协议本身仍按当前版本的实现情况为准。')
+        tk.Label(self, text=note, bg='#F0F0F0', fg='#8A8F96', font=FONTS.get('small'),
+                 anchor='w', justify='left', wraplength=540).pack(fill='x', padx=16, pady=(0, 8))
+
+        btns = tk.Frame(self, bg='#F0F0F0')
+        btns.pack(fill='x', padx=14, pady=(0, 12))
+        self.activate_btn = HoverButton(btns, text='立即激活', font=FONTS.get('body'),
+                                        bg='#F7FBFF', hover_bg=C_BLUE_LIGHT, fg='#1F5FA8',
+                                        padx=16, pady=5, border_color='#7AA7D4',
+                                        command=self._start_activate)
+        self.activate_btn.pack(side='left', padx=(0, 8))
+        self.verify_btn = HoverButton(btns, text='重新验证', font=FONTS.get('body'),
+                                      bg='#F0F0F0', hover_bg='#E3EEF8', fg='#444444',
+                                      padx=14, pady=5, border_color='#C9D3DD',
+                                      command=self._start_verify)
+        self.verify_btn.pack(side='left', padx=(0, 8))
+        HoverButton(btns, text='关闭', font=FONTS.get('body'), bg='#F0F0F0',
+                    hover_bg='#E3EEF8', fg='#444444', padx=18, pady=5,
+                    border_color='#AEBBC8', command=self.close).pack(side='right')
+
+        _center_window(self, app.root, 600, 420)
+        self.bind('<Escape>', lambda e: self.close())
+        self._refresh_from_manager()
+        self._poll_pending()
+
+    def _copy_device(self):
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self.manager.device_id)
+            self.message_label.configure(text='设备码已复制。', fg='#2E7D4F')
+        except Exception:
+            pass
+
+    def _refresh_from_manager(self):
+        snap = self.manager.snapshot()
+        state = snap['state']
+        if state == 'activated':
+            text = '已激活 · 屏幕广播入口已解锁'
+            color = '#1B7F4B'
+        elif state in ('verifying', 'unverified'):
+            text = '正在验证激活状态…'
+            color = '#8A6A00'
+        elif state == 'offline':
+            text = '无法验证激活状态'
+            color = '#B33A34'
+        elif state == 'invalid':
+            text = '激活未通过'
+            color = '#B33A34'
+        else:
+            text = '未激活 · 屏幕广播入口已锁定'
+            color = '#B26A00'
+        self.status_label.configure(text=text, fg=color)
+        msg = snap.get('message') or ''
+        self.message_label.configure(text=msg, fg='#8A4B00' if state in ('offline', 'invalid') else '#777777')
+        self.device_var.set(snap.get('device_id') or '')
+
+    def _set_busy(self, busy, message=None):
+        self.busy = busy
+        try:
+            self.activate_btn.set_enabled(not busy)
+            self.verify_btn.set_enabled(not busy)
+        except Exception:
+            pass
+        if message:
+            self.message_label.configure(text=message, fg='#777777')
+
+    def _start_activate(self):
+        if self.busy:
+            return
+        key = self.key_var.get().strip()
+        if not key:
+            OfficialDialog.alert(self, '请输入激活码。', kind='info')
+            return
+        self._set_busy(True, '正在激活…')
+        threading.Thread(target=self._activate_worker, args=(key,), daemon=True).start()
+
+    def _activate_worker(self, key):
+        result = self.manager.activate(key)
+        self._pending.put(('activate', result))
+
+    def _activate_done(self, result):
+        if self.closed:
+            return
+        self._set_busy(False)
+        if result.get('ok'):
+            self.key_var.set('')
+            self._refresh_from_manager()
+            self.app._apply_activation_state()
+            self.message_label.configure(text='激活成功，屏幕广播入口已解锁。', fg='#2E7D4F')
+        else:
+            self._refresh_from_manager()
+            self.message_label.configure(text=result.get('message') or '激活失败', fg='#B33A34')
+
+    def _start_verify(self):
+        if self.busy:
+            return
+        self._set_busy(True, '正在验证…')
+        self.manager.verify_async(lambda _snap: self._pending.put(('verify', _snap)))
+
+    def _poll_pending(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                kind, payload = self._pending.get_nowait()
+                if kind == 'activate':
+                    self._activate_done(payload)
+                elif kind == 'verify':
+                    self._verify_finished()
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            self._poll_id = self.after(100, self._poll_pending)
+        except Exception:
+            pass
+
+    def _verify_finished(self):
+        if self.closed:
+            return
+        self._set_busy(False)
+        self._refresh_from_manager()
+        self.app._apply_activation_state()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            if self._poll_id is not None:
+                self.after_cancel(self._poll_id)
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if getattr(self.app, 'activation_window', None) is self:
+            self.app.activation_window = None
+
+
+# -------------------- 接入 TeacherGui --------------------
+def _gui_apply_activation_state(self):
+    snap = self.activation_manager.snapshot()
+    label = getattr(self, 'activation_label', None)
+    if label is not None:
+        colors = {
+            'activated': ('已激活', '#1B7F4B'),
+            'verifying': ('验证中…', '#8A6A00'),
+            'unverified': ('验证中…', '#8A6A00'),
+            'offline': ('验证失败', '#B33A34'),
+            'invalid': ('未激活', '#B33A34'),
+        }
+        text, color = colors.get(snap['state'], ('未激活', '#B26A00'))
+        try:
+            label.configure(text=text, fg=color)
+        except Exception:
+            pass
+    locked = not (snap['verified'] and ACTIVATION_FEATURE_SCREEN in snap['features'])
+    btn = getattr(self, 'tool_buttons', {}).get('broadcast') if hasattr(self, 'tool_buttons') else None
+    if btn is not None:
+        try:
+            btn.set_locked(locked)
+        except Exception:
+            pass
+
+
+def _gui_activation_verify_done(self, _snap):
+    self._activation_refreshing = False
+    try:
+        self.root.after(0, self._apply_activation_state)
+    except Exception:
+        pass
+
+
+def _gui_start_activation_verify(self):
+    if getattr(self, '_activation_refreshing', False):
+        return
+    self._activation_refreshing = True
+    self.activation_manager.verify_async(
+        lambda snap: self.activation_queue.put(('verify', snap)))
+
+
+def _gui_poll_activation_ui(self):
+    if getattr(self, 'closing', False):
+        return
+    try:
+        while True:
+            kind, snap = self.activation_queue.get_nowait()
+            if kind == 'verify':
+                self._activation_refreshing = False
+                if snap:
+                    text = '激活状态：' + (snap.get('label') or '未激活')
+                    if snap.get('message'):
+                        text += '（' + str(snap.get('message')) + '）'
+                    if text != getattr(self, '_last_activation_text', None):
+                        self._last_activation_text = text
+                        try:
+                            self.append_event_now(text)
+                        except Exception:
+                            pass
+                self._apply_activation_state()
+    except queue.Empty:
+        pass
+    except Exception:
+        pass
+    try:
+        self._activation_poll_id = self.root.after(150, self._poll_activation_ui)
+    except Exception:
+        pass
+
+
+def _gui_open_activation_window(self):
+    if getattr(self, 'activation_window', None) is not None:
+        try:
+            self.activation_window.lift()
+            self.activation_window.focus_set()
+            self.activation_window._refresh_from_manager()
+            return
+        except Exception:
+            self.activation_window = None
+    self.activation_window = ActivationWindow(self)
+
+
+def _gui_action_broadcast(self):
+    if not self.activation_manager.feature_enabled(ACTIVATION_FEATURE_SCREEN):
+        self.open_activation_window()
+        return
+    # 激活通过后仍沿用当前版本对“屏幕广播”的界面行为（协议尚未实现）。
+    self.action_unsupported('屏幕广播')
+
+
+TeacherGui._apply_activation_state = _gui_apply_activation_state
+TeacherGui._start_activation_verify = _gui_start_activation_verify
+TeacherGui._poll_activation_ui = _gui_poll_activation_ui
+TeacherGui.open_activation_window = _gui_open_activation_window
+TeacherGui.action_broadcast = _gui_action_broadcast
 
 
 def main():

@@ -605,7 +605,7 @@
 <div class="update-strip" id="updateStrip">
   <div class="container">
     <span class="u-tag"><i class="dot"></i>更新</span>
-    <span class="u-text">2026-12-26 · 项目开源：已添加 MIT License 与 GitHub README</span>
+    <span class="u-text">2026-12-26 · 新增软件激活系统，未激活时“屏幕广播”入口锁定</span>
     <a class="u-link" href="#changelog">查看更新记录 →</a>
     <button class="u-close" id="updateClose" aria-label="关闭更新提示" title="关闭">×</button>
   </div>
@@ -697,6 +697,11 @@
           <span class="ico"><svg><use href="#i-chat"/></svg></span>
           <h3>讨论与分组教学 <span class="badge badge-ok">已实现</span></h3>
           <p>向指定学生或全部选中学生发送聊天消息并接收回复；本地分组后可整组群发消息或批量监视。</p>
+        </article>
+        <article class="feature reveal">
+          <span class="ico"><svg><use href="#i-shield"/></svg></span>
+          <h3>软件激活 <span class="badge badge-new">新增</span></h3>
+          <p>未激活时锁定“屏幕广播”入口；输入管理员发放的激活码，联网校验并绑定设备后解锁。</p>
         </article>
         <article class="feature reveal">
           <span class="ico"><svg><use href="#i-board"/></svg></span>
@@ -873,7 +878,8 @@ python teacher_gui.py</pre>
             <tr><td>抢答竞赛 / 问答</td><td><span class="badge badge-new">本轮新增</span></td><td>CResponse 事务：RPAN / RPAA / RPAR 与固定 GUID</td></tr>
             <tr><td>共享白板</td><td><span class="badge badge-local">本地实现</span></td><td>本地绘制、清空与保存；网络广播尚未接入</td></tr>
             <tr><td>考试 / 调查 / 文件分发 / 文件收集</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版按钮与菜单，协议尚未接入</td></tr>
-            <tr><td>屏幕广播 / 语音广播 / 网络影院 / 视频直播</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版入口，点击后提示未实现</td></tr>
+            <tr><td>屏幕广播</td><td><span class="badge badge-new">需激活</span></td><td>未激活时入口锁定；激活并联网校验成功后解锁入口（广播协议本身尚未实现）</td></tr>
+            <tr><td>语音广播 / 网络影院 / 视频直播</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版入口，点击后提示未实现</td></tr>
           </tbody>
         </table>
       </div>
@@ -894,9 +900,18 @@ python teacher_gui.py</pre>
       </div>
       <div class="changelog">
         <article class="log-item latest">
-          <span class="log-dot"><svg><use href="#i-file"/></svg></span>
+          <span class="log-dot"><svg><use href="#i-shield"/></svg></span>
           <div class="log-card">
             <div class="log-head"><span class="badge badge-new">最新</span><span class="log-date">2026-12-26</span></div>
+            <h3>新增软件激活与“屏幕广播”门禁</h3>
+            <p>部署了 HTTPS 激活后端和管理后台，支持批量生成激活码、绑定设备、停用/撤销与导出 CSV。客户端未激活或验证失败时，“屏幕广播”入口保持锁定；激活并联网验证成功后解锁该入口。</p>
+            <div class="log-tags"><span class="log-tag">软件激活</span><span class="log-tag">屏幕广播门禁</span><span class="log-tag">管理后台</span></div>
+          </div>
+        </article>
+        <article class="log-item">
+          <span class="log-dot"><svg><use href="#i-file"/></svg></span>
+          <div class="log-card">
+            <div class="log-head"><span class="badge badge-ok">开源</span><span class="log-date">2026-12-26</span></div>
             <h3>开源发布准备：MIT License 与 README</h3>
             <p>新增 <span class="mono">LICENSE</span>（MIT 许可证）和面向 GitHub 的 <span class="mono">README.md</span>，补充项目介绍、功能状态、快速开始、协议说明与免责声明；下载区新增 <span class="mono">LICENSE</span> 和一页版 Word 免责声明 <span class="mono">DISCLAIMER.docx</span>。现在可将仓库文件完整上传到 <span class="mono">win363639-ui/jiyuteachergui</span> 开源发布。</p>
             <div class="log-tags"><span class="log-tag">开源</span><span class="log-tag">MIT License</span><span class="log-tag">README</span></div>
