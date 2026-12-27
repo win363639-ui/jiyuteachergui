@@ -55,7 +55,7 @@ python teacher_gui.py
 python teacher_gui.py --demo
 ```
 
-> 需要带 Tkinter 的 Python。项目已随包提供 `downloads/python-3.9.11.exe`（Windows 安装包，自带 Tkinter），可直接从网页下载。
+> `--demo` 只注入示例学生，仍需先激活才能显示主界面。需要带 Tkinter 的 Python。项目已随包提供 `downloads/python-3.9.11.exe`（Windows 安装包，自带 Tkinter），可直接从网页下载。
 
 ### macOS / Linux
 

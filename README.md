@@ -91,6 +91,8 @@ python teacher_gui.py
 python teacher_gui.py --demo
 ```
 
+> `--demo` 只注入示例学生，仍需先输入有效激活码并完成在线验证，才会显示主界面。
+
 ## 文件说明
 
 | 文件 | 说明 |
