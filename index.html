@@ -605,7 +605,7 @@
 <div class="update-strip" id="updateStrip">
   <div class="container">
     <span class="u-tag"><i class="dot"></i>更新</span>
-    <span class="u-text">2026-12-27 · 启动强制激活：验证激活码后才能进入主界面并可使用全部功能</span>
+    <span class="u-text">2026-12-27 · 新增本地网页考试：教师创建试卷，学生浏览器答题，支持评分与导出</span>
     <a class="u-link" href="#changelog">查看更新记录 →</a>
     <button class="u-close" id="updateClose" aria-label="关闭更新提示" title="关闭">×</button>
   </div>
@@ -687,6 +687,11 @@
           <span class="ico"><svg><use href="#i-bolt"/></svg></span>
           <h3>抢答竞赛 <span class="badge badge-new">本轮新增</span></h3>
           <p>按官方 CResponse 事务实现抢答与问答：学生抢答、提交答案、自动判分、公布结果与下一题。</p>
+        </article>
+        <article class="feature reveal">
+          <span class="ico"><svg><use href="#i-exam"/></svg></span>
+          <h3>考试（本地网页） <span class="badge badge-local">本地实现</span></h3>
+          <p>创建单选/多选/判断/填空/问答试卷，学生在浏览器答题；自动与手动评分、导出 CSV。不兼容极域官方学生端考试协议。</p>
         </article>
         <article class="feature reveal">
           <span class="ico"><svg><use href="#i-lock"/></svg></span>
@@ -878,7 +883,8 @@ python teacher_gui.py</pre>
             <tr><td>讨论</td><td><span class="badge badge-ok">已实现</span></td><td>MESS 聊天消息发送与接收记录</td></tr>
             <tr><td>抢答竞赛 / 问答</td><td><span class="badge badge-new">本轮新增</span></td><td>CResponse 事务：RPAN / RPAA / RPAR 与固定 GUID</td></tr>
             <tr><td>共享白板</td><td><span class="badge badge-local">本地实现</span></td><td>本地绘制、清空与保存；网络广播尚未接入</td></tr>
-            <tr><td>考试 / 调查 / 文件分发 / 文件收集</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版按钮与菜单，协议尚未接入</td></tr>
+            <tr><td>考试（本地网页）</td><td><span class="badge badge-local">本地实现</span></td><td>创建本地试卷，学生浏览器答题；自动/手动评分与 CSV 导出；不兼容官方考试协议</td></tr>
+            <tr><td>调查 / 文件分发 / 文件收集</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版按钮与菜单，协议尚未接入</td></tr>
             <tr><td>屏幕广播</td><td><span class="badge badge-demo">界面演示</span></td><td>激活后才能进入主界面；屏幕广播协议本身尚未实现</td></tr>
             <tr><td>语音广播 / 网络影院 / 视频直播</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版入口，点击后提示未实现</td></tr>
           </tbody>
@@ -901,9 +907,18 @@ python teacher_gui.py</pre>
       </div>
       <div class="changelog">
         <article class="log-item latest">
-          <span class="log-dot"><svg><use href="#i-lock"/></svg></span>
+          <span class="log-dot"><svg><use href="#i-exam"/></svg></span>
           <div class="log-card">
             <div class="log-head"><span class="badge badge-new">最新</span><span class="log-date">2026-12-27</span></div>
+            <h3>新增本地网页考试系统</h3>
+            <p>教师可创建单选、多选、判断、填空、问答试卷，启动教师机上的临时网页；学生用浏览器访问网址作答。支持查看提交、自动/手动评分和导出 CSV。该功能不兼容极域官方学生端考试协议。</p>
+            <div class="log-tags"><span class="log-tag">考试</span><span class="log-tag">本地网页</span><span class="log-tag">评分导出</span></div>
+          </div>
+        </article>
+        <article class="log-item">
+          <span class="log-dot"><svg><use href="#i-lock"/></svg></span>
+          <div class="log-card">
+            <div class="log-head"><span class="badge badge-ok">已上线</span><span class="log-date">2026-12-27</span></div>
             <h3>激活改为启动强制门禁：激活后可使用全部功能</h3>
             <p>未激活时不再显示主界面，只显示软件激活窗口；关闭激活窗口会退出程序。输入有效激活码并通过联网验证后，主界面才会显示并解锁全部功能；每次启动都会重新验证。</p>
             <div class="log-tags"><span class="log-tag">启动门禁</span><span class="log-tag">全部功能</span><span class="log-tag">强制激活</span></div>

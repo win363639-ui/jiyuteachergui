@@ -4516,6 +4516,8 @@ class TeacherGui:
         self.response_window = None
         self.response_server = None
         self.activation_window = None
+        self.exam_window = None
+        self.exam_editor_window = None
         self.activation_manager = ActivationManager()
         self.activation_queue = queue.Queue()
         self._activation_poll_id = None
@@ -5489,13 +5491,9 @@ class TeacherGui:
             ]
         if key == 'exam':
             return [
-                S._mi('创建试卷', '创建或编辑试卷', 'exam', S._unsupported_cb('创建试卷', '考试')),
-                S._mi('开始考试', '开始考试', 'exam', S._unsupported_cb('开始考试', '考试')),
-                S._mi('评分', '对试卷评分', 'exam', S._unsupported_cb('评分', '考试')),
-                '-',
-                S._mi('创建答题卡', '新建或编辑答题卡', 'exam', S._unsupported_cb('创建答题卡', '考试')),
-                S._mi('开始考试', '开始一个答题卡考试', 'exam', S._unsupported_cb('开始考试', '考试')),
-                S._mi('评分', '对试卷评分', 'exam', S._unsupported_cb('评分', '考试')),
+                S._mi('新建试卷...', '创建本地试卷；学生在浏览器答题', 'exam', lambda: S.open_exam_editor()),
+                S._mi('开始考试...', '选择试卷并启动本地网页考试', 'exam', S.open_exam_window),
+                S._mi('评分与导出...', '给答卷评分并导出 CSV 成绩', 'exam', S.open_exam_window),
             ]
         if key == 'survey':
             return [
@@ -5925,7 +5923,8 @@ class TeacherGui:
             pass
         for attr in ('monitor_window', 'remote_window', 'chat_window',
                      'group_window', 'settings_window', 'help_window',
-                     'response_window', 'activation_window'):
+                     'response_window', 'activation_window',
+                     'exam_window', 'exam_editor_window'):
             w = getattr(self, attr, None)
             if w is not None:
                 try:
@@ -7032,9 +7031,12 @@ class HelpWindow(tk.Toplevel):
     （学生提交答案、按参考答案自动判分），使用 RPAN/RPAA/RPAR 数据包。
   · 共享白板：本地电子白板，支持笔、橡皮、直线、矩形、椭圆、清空、保存
     （尚未实现向学生端的网络共享）。
+  · 考试：本地网页考试。教师可创建选择题/判断题/填空题/问答题试卷，
+    学生用浏览器访问教师机网址作答；支持自动评分、手动评分和成绩导出。
+    不兼容极域官方学生端考试协议，也不读取官方 .qiz 试卷。
 
 【界面演示功能（保留原版按钮与菜单，协议未实现）】
-  屏幕广播、语音广播、网络影院、视频直播、考试、调查、
+  屏幕广播、语音广播、网络影院、视频直播、调查、
   文件分发、文件收集、共享白板的网络广播。点击后会给出提示，不会发送指令。
 
 【操作提示】
@@ -7757,6 +7759,1630 @@ def _gui_shutdown_response(self):
 
 TeacherGui.open_response_window = _gui_open_response_window
 TeacherGui._shutdown_response = _gui_shutdown_response
+
+
+# -------------------- 本地网页考试（非官方考试协议） --------------------
+# 学生通过浏览器访问教师机上的临时 HTTP 服务答题；不依赖极域学生端协议。
+import http.server
+import html
+import csv
+import copy
+import secrets
+import urllib.parse
+
+
+def _exam_default_dir():
+    candidates = [
+        os.path.join(APP_DIR, 'exams'),
+        os.path.join(os.path.expanduser('~'), '.jiyu_teacher_exams'),
+    ]
+    for base in candidates:
+        try:
+            os.makedirs(os.path.join(base, 'results'), exist_ok=True)
+            os.makedirs(os.path.join(base, 'exports'), exist_ok=True)
+            probe = os.path.join(base, 'results', '.write_test')
+            with open(probe, 'w', encoding='utf-8') as fh:
+                fh.write('ok')
+            os.remove(probe)
+            return base
+        except OSError:
+            continue
+    return os.path.join(os.path.expanduser('~'), '.jiyu_teacher_exams')
+
+
+EXAM_DATA_DIR = _exam_default_dir()
+EXAM_HTTP_PORT = 8765
+EXAM_TYPE_LABELS = {
+    'single': '单选题',
+    'multiple': '多选题',
+    'truefalse': '判断题',
+    'fill': '填空题',
+    'essay': '问答题',
+}
+EXAM_TYPE_VALUES = ('单选题', '多选题', '判断题', '填空题', '问答题')
+EXAM_LABEL_TYPES = {v: k for k, v in EXAM_TYPE_LABELS.items()}
+
+
+def _exam_now():
+    return datetime.datetime.now().isoformat(timespec='seconds')
+
+
+def _exam_time_text(value):
+    if not value:
+        return '—'
+    try:
+        if value.endswith('Z'):
+            dt = datetime.datetime.fromisoformat(value[:-1] + '+00:00').astimezone()
+        else:
+            dt = datetime.datetime.fromisoformat(value)
+        return dt.strftime('%m-%d %H:%M:%S')
+    except Exception:
+        return str(value)[:19]
+
+
+def _exam_atomic_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def _exam_default_question():
+    return {
+        'id': uuid.uuid4().hex,
+        'type': 'single',
+        'title': '',
+        'options': ['选项 A', '选项 B', '选项 C', '选项 D'],
+        'answer': '',
+        'score': 5,
+    }
+
+
+def _exam_normalize_answer(raw):
+    if isinstance(raw, (list, tuple)):
+        text = ''.join(str(x) for x in raw)
+    else:
+        text = str(raw if raw is not None else '')
+    return ''.join(ch for ch in text.upper() if 'A' <= ch <= 'Z')
+
+
+class ExamStore:
+    def __init__(self, data_dir=None):
+        self.data_dir = data_dir or EXAM_DATA_DIR
+        self.results_dir = os.path.join(self.data_dir, 'results')
+        self.exports_dir = os.path.join(self.data_dir, 'exports')
+        os.makedirs(self.results_dir, exist_ok=True)
+        os.makedirs(self.exports_dir, exist_ok=True)
+
+    def list_exams(self):
+        exams = []
+        try:
+            names = os.listdir(self.data_dir)
+        except OSError:
+            return []
+        for name in names:
+            if not name.endswith('.json') or name.startswith('.'):
+                continue
+            try:
+                with open(os.path.join(self.data_dir, name), 'r', encoding='utf-8') as fh:
+                    exam = json.load(fh)
+                if isinstance(exam, dict) and isinstance(exam.get('questions'), list):
+                    exams.append(exam)
+            except Exception:
+                continue
+        exams.sort(key=lambda e: e.get('modified_at') or e.get('created_at') or '', reverse=True)
+        return exams
+
+    def save_exam(self, exam):
+        exam = dict(exam)
+        if not exam.get('id'):
+            exam['id'] = uuid.uuid4().hex
+        now = _exam_now()
+        exam.setdefault('created_at', now)
+        exam['modified_at'] = now
+        exam['questions'] = [dict(q) for q in exam.get('questions', [])]
+        for q in exam['questions']:
+            if not q.get('id'):
+                q['id'] = uuid.uuid4().hex
+        _exam_atomic_json(os.path.join(self.data_dir, exam['id'] + '.json'), exam)
+        return exam
+
+    def save_result(self, result):
+        path = result.get('result_path')
+        if not path:
+            stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+            path = os.path.join(self.results_dir, '%s_%s.json' % (result.get('exam', {}).get('id', 'exam'), stamp))
+        _exam_atomic_json(path, result)
+        return path
+
+
+EXAM_STORE = ExamStore()
+
+
+# -------------------- 考试会话与 HTTP 服务 --------------------
+class _ExamHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, exam_server):
+        self.exam_server = exam_server
+        super().__init__(address, handler)
+
+
+class ExamServer:
+    """一次网页考试会话。所有 HTTP 线程通过 self.lock 访问提交数据。"""
+
+    def __init__(self, exam, store=None, host='0.0.0.0', base_port=EXAM_HTTP_PORT, url_host=None):
+        self.exam = copy.deepcopy(exam)
+        self.store = store or EXAM_STORE
+        self.host = host
+        self.base_port = int(base_port)
+        self.url_host = url_host or ip
+        self.lock = threading.RLock()
+        self.submissions = {}
+        self.by_key = {}
+        self.active = True
+        self.started_at = time.time()
+        minutes = float(exam.get('duration') or 0)
+        self.duration = max(1.0, minutes) * 60.0
+        self.deadline = self.started_at + self.duration
+        self.stopped_at = None
+        self.httpd = None
+        self.thread = None
+        self.port = None
+        self.url = None
+        self.result_path = None
+        self._result_saved_once = False
+        self._saved_text = None
+
+    # ---------- 生命周期 ----------
+    def start_http(self):
+        last_error = None
+        for port in range(self.base_port, self.base_port + 30):
+            try:
+                httpd = _ExamHTTPServer((self.host, port), _ExamRequestHandler, self)
+            except OSError as e:
+                last_error = e
+                continue
+            self.httpd = httpd
+            self.port = port
+            self.thread = threading.Thread(target=httpd.serve_forever, name='exam-http', daemon=True)
+            self.thread.start()
+            self.url = 'http://%s:%d/' % (self.url_host, port)
+            return self.url
+        raise RuntimeError('无法启动考试网页服务器：%s' % last_error)
+
+    def stop(self):
+        with self.lock:
+            if not self.active and self.httpd is None:
+                return
+            self.active = False
+            self.stopped_at = _exam_now()
+            try:
+                self._save_result_locked()
+            except Exception:
+                logger.exception('[考试] 保存考试结果失败')
+            httpd = self.httpd
+            self.httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+            if self.thread is not None:
+                try:
+                    self.thread.join(timeout=2)
+                except Exception:
+                    pass
+
+    def is_open(self):
+        with self.lock:
+            if not self.active:
+                return False
+            # 给浏览器自动提交和网络传输留一点余量。
+            return time.time() <= self.deadline + 35
+
+    def remaining(self):
+        return max(0.0, self.deadline - time.time())
+
+    # ---------- 提交数据 ----------
+    def create_submission(self, name, student_no=''):
+        name = str(name or '').strip()[:60]
+        student_no = str(student_no or '').strip()[:40]
+        if not name:
+            raise ValueError('请输入姓名')
+        key = name + '|' + student_no
+        with self.lock:
+            sid = self.by_key.get(key)
+            if sid and sid in self.submissions:
+                return sid
+            sid = secrets.token_urlsafe(18)
+            n = len(self.exam.get('questions', []))
+            self.submissions[sid] = {
+                'sid': sid,
+                'name': name,
+                'student_no': student_no,
+                'answers': {},
+                'scores': [None] * n,
+                'graded': [False] * n,
+                'started_at': _exam_now(),
+                'updated_at': _exam_now(),
+                'submitted': False,
+                'submitted_at': None,
+            }
+            self.by_key[key] = sid
+            return sid
+
+    def submit(self, sid, raw_answers):
+        with self.lock:
+            if not self.is_open():
+                return False, '考试已结束，无法提交。'
+            sub = self.submissions.get(sid)
+            if sub is None:
+                return False, '找不到作答记录，请重新进入考试。'
+            if sub.get('submitted'):
+                return False, '这份答卷已经提交过了。'
+            questions = self.exam.get('questions', [])
+            answers = {}
+            for i, q in enumerate(questions):
+                raw = raw_answers.get(str(i))
+                typ = q.get('type')
+                if typ == 'multiple':
+                    if raw is None:
+                        raw = []
+                    if not isinstance(raw, (list, tuple)):
+                        raw = [raw]
+                    answers[str(i)] = _exam_normalize_answer(raw)
+                elif typ in ('single', 'truefalse'):
+                    answers[str(i)] = _exam_normalize_answer(raw)
+                else:
+                    text = str(raw if raw is not None else '')
+                    answers[str(i)] = text[:20000]
+            sub['answers'] = answers
+            self._grade_locked(sub)
+            sub['submitted'] = True
+            sub['submitted_at'] = _exam_now()
+            sub['updated_at'] = sub['submitted_at']
+            self._save_result_locked()
+            return True, ''
+
+    def _grade_locked(self, sub):
+        questions = self.exam.get('questions', [])
+        n = len(questions)
+        scores = list(sub.get('scores') or [None] * n)
+        graded = list(sub.get('graded') or [False] * n)
+        if len(scores) < n:
+            scores += [None] * (n - len(scores))
+        if len(graded) < n:
+            graded += [False] * (n - len(graded))
+        for i, q in enumerate(questions):
+            typ = q.get('type')
+            full = float(q.get('score') or 0)
+            ans = str(sub.get('answers', {}).get(str(i), '') or '')
+            if typ in ('single', 'truefalse'):
+                scores[i] = full if _exam_normalize_answer(ans) == _exam_normalize_answer(q.get('answer', '')) else 0.0
+                graded[i] = True
+            elif typ == 'multiple':
+                scores[i] = full if _exam_normalize_answer(ans) == _exam_normalize_answer(q.get('answer', '')) else 0.0
+                graded[i] = True
+            elif typ == 'fill':
+                accepted = [x.strip().casefold() for x in str(q.get('answer') or '').split('|') if x.strip()]
+                scores[i] = full if accepted and ans.strip().casefold() in accepted else 0.0
+                graded[i] = True
+            else:
+                scores[i] = None
+                graded[i] = False
+        sub['scores'] = scores
+        sub['graded'] = graded
+
+    def set_scores(self, sid, scores):
+        with self.lock:
+            sub = self.submissions.get(sid)
+            if sub is None:
+                return False, '找不到该学生提交。'
+            questions = self.exam.get('questions', [])
+            if len(scores) != len(questions):
+                return False, '评分数量与题目数量不一致。'
+            clean = []
+            for i, (q, value) in enumerate(zip(questions, scores)):
+                try:
+                    val = float(value)
+                except (TypeError, ValueError):
+                    return False, '第 %d 题分数不是有效数字。' % (i + 1)
+                maximum = float(q.get('score') or 0)
+                if val < 0 or val > maximum + 1e-6:
+                    return False, '第 %d 题分数应在 0 到 %g 之间。' % (i + 1, maximum)
+                clean.append(val)
+            sub['scores'] = clean
+            sub['graded'] = [True] * len(questions)
+            sub['updated_at'] = _exam_now()
+            self._save_result_locked()
+            return True, ''
+
+    @staticmethod
+    def total_score(sub):
+        return sum(float(x or 0) for x in (sub.get('scores') or []))
+
+    @staticmethod
+    def pending_grade(sub, n_questions):
+        if not sub.get('submitted'):
+            return False
+        graded = list(sub.get('graded') or [])
+        return any(not (graded[i] if i < len(graded) else False) for i in range(n_questions))
+
+    def _save_result_locked(self):
+        payload = {
+            'exam': copy.deepcopy(self.exam),
+            'started_at': datetime.datetime.fromtimestamp(self.started_at).isoformat(timespec='seconds'),
+            'deadline': datetime.datetime.fromtimestamp(self.deadline).isoformat(timespec='seconds'),
+            'stopped_at': self.stopped_at,
+            'saved_at': _exam_now(),
+            'submissions': copy.deepcopy(list(self.submissions.values())),
+        }
+        if not self.result_path:
+            stamp = datetime.datetime.fromtimestamp(self.started_at).strftime('%Y%m%d_%H%M%S')
+            self.result_path = os.path.join(self.store.results_dir, '%s_%s.json' %
+                                            (self.exam.get('id', 'exam'), stamp))
+        payload['result_path'] = self.result_path
+        self.store.save_result(payload)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                'exam': copy.deepcopy(self.exam),
+                'active': bool(self.active),
+                'started_at': self.started_at,
+                'deadline': self.deadline,
+                'stopped_at': self.stopped_at,
+                'port': self.port,
+                'url': self.url,
+                'remaining': self.remaining() if self.active else 0.0,
+                'submissions': [copy.deepcopy(s) for s in self.submissions.values()],
+            }
+
+
+# -------------------- 学生端网页 --------------------
+_EXAM_STYLE = '''
+*{box-sizing:border-box}body{margin:0;background:#eef3f8;color:#1d2d42;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.65}
+.wrap{max-width:880px;margin:0 auto;padding:26px 16px 48px}
+.card{background:#fff;border:1px solid #dce6f1;border-radius:16px;box-shadow:0 8px 28px rgba(25,60,100,.08);padding:24px}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:0 0 10px}.sub{color:#66788d;font-size:13px;margin:0 0 18px}
+.row{display:flex;gap:12px;flex-wrap:wrap}.row>*{flex:1;min-width:180px}
+label{font-size:13px;color:#52667c;display:block;margin-bottom:5px}input[type=text],textarea{width:100%;font:inherit;border:1px solid #c9d8e9;border-radius:9px;padding:9px 10px;background:#fbfdff}
+input[type=text]:focus,textarea:focus{outline:3px solid rgba(31,111,235,.15);border-color:#73a5ee}textarea{min-height:88px;resize:vertical}
+.btn{display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:10px;padding:10px 20px;font:inherit;font-weight:700;cursor:pointer;background:linear-gradient(135deg,#2e9bf0,#1f6feb);color:#fff;box-shadow:0 5px 14px rgba(31,111,235,.2)}
+.btn:hover{filter:brightness(.97)}.topline{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:flex-start;margin-bottom:14px}
+.meta{font-size:13px;color:#66788d}.timer{font-size:15px;font-weight:700;color:#1f6feb;background:#eef5ff;border:1px solid #d5e4f8;border-radius:10px;padding:7px 12px;white-space:nowrap}
+.q{border-top:1px solid #edf2f8;padding:20px 0}.q:first-of-type{border-top:0}.qtitle{white-space:pre-wrap;word-break:break-word;font-size:15.5px;margin:0 0 12px}
+.qno{color:#1f6feb;font-weight:700}.points{color:#66788d;font-size:12.5px;font-weight:400;margin-left:6px}
+.opt{display:block;border:1px solid #d9e4f1;border-radius:10px;padding:9px 12px;margin:7px 0;cursor:pointer;background:#fbfdff}.opt:hover{border-color:#9fc2f0;background:#f5faff}
+.opt input{margin-right:8px;vertical-align:-1px}.opt span.letter{font-weight:700;color:#355b85;margin-right:7px}
+.essay{min-height:110px}.actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px;flex-wrap:wrap}
+.notice{background:#fff;border:1px solid #dce6f1;border-radius:16px;padding:32px;text-align:center}.notice h1{font-size:26px}.notice p{color:#66788d}
+.badge{display:inline-block;background:#e9f7ef;color:#16875d;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+.footer{text-align:center;color:#8a99aa;font-size:12px;margin-top:18px}
+@media(max-width:600px){.wrap{padding:14px 10px 30px}.card{padding:16px}h1{font-size:21px}}
+'''
+
+
+def _exam_html_page(title, body):
+    return ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<title>%s</title><style>%s</style></head><body><div class="wrap">%s'
+            '<div class="footer">极域教师端模拟器 · 本地网页考试</div></div></body></html>'
+            % (html.escape(title), _EXAM_STYLE, body))
+
+
+def _exam_identity_html(exam):
+    body = (
+        '<div class="card"><h1>%s</h1><p class="sub">%s · 请先填写姓名后开始答题</p>'
+        '<form method="post" action="/start"><div class="row">'
+        '<div><label for="name">姓名（必填）</label><input id="name" name="name" type="text" maxlength="60" required autofocus></div>'
+        '<div><label for="student_no">学号（可选）</label><input id="student_no" name="student_no" type="text" maxlength="40"></div>'
+        '</div><div class="actions"><button class="btn" type="submit">开始答题</button></div></form>'
+        '<p class="sub" style="margin-top:16px;">提交后请等待教师评分；考试期间请勿关闭此页面。</p></div>'
+        % (html.escape(str(exam.get('title', '考试'))), html.escape('%d 分钟 · %d 题' %
+           (int(exam.get('duration') or 0), len(exam.get('questions', [])))))
+    )
+    return _exam_html_page('进入考试', body)
+
+
+def _exam_question_html(q, index, sub):
+    qtype = q.get('type')
+    raw = str(sub.get('answers', {}).get(str(index), '') or '')
+    title = html.escape(str(q.get('title', '')))
+    points = html.escape(str(q.get('score', 0)))
+    head = ('<div class="q"><p class="qtitle"><span class="qno">%d.</span> %s'
+            '<span class="points">（%s 分 · %s）</span></p>'
+            % (index + 1, title, points, html.escape(EXAM_TYPE_LABELS.get(qtype, qtype))))
+    if qtype in ('single', 'multiple', 'truefalse'):
+        options = ['正确', '错误'] if qtype == 'truefalse' else (q.get('options') or [])
+        selected = _exam_normalize_answer(raw)
+        multiple = qtype == 'multiple'
+        parts = []
+        for j, text in enumerate(options):
+            letter = chr(65 + j)
+            checked = ' checked' if ((letter in selected and multiple) or (selected == letter and not multiple)) else ''
+            input_type = 'checkbox' if multiple else 'radio'
+            parts.append('<label class="opt"><input type="%s" name="q_%d" value="%s"%s>'
+                         '<span class="letter">%s.</span>%s</label>'
+                         % (input_type, index, html.escape(letter), checked,
+                            html.escape(letter), html.escape(str(text))))
+        return head + ''.join(parts) + '</div>'
+    if qtype == 'fill':
+        return head + ('<input type="text" name="q_%d" value="%s" maxlength="500">'
+                       % (index, html.escape(raw, quote=True))) + '</div>'
+    return head + ('<textarea class="essay" name="q_%d" maxlength="20000">%s</textarea>'
+                   % (index, html.escape(raw))) + '</div>'
+
+
+def _exam_paper_html(exam, sub, remaining):
+    questions = exam.get('questions', [])
+    qhtml = ''.join(_exam_question_html(q, i, sub) for i, q in enumerate(questions))
+    body = (
+        '<div class="card"><div class="topline"><div><h1>%s</h1>'
+        '<div class="meta">%s · %s（%s）</div></div>'
+        '<div class="timer">剩余时间：<span id="timer">--:--</span></div></div>'
+        '<form id="examForm" method="post" action="/submit">%s'
+        '<div class="actions"><button class="btn" type="submit" id="submitBtn">提交试卷</button></div>'
+        '</form></div>'
+        '<script>(function(){var remain=%d;var el=document.getElementById("timer");'
+        'var form=document.getElementById("examForm");var sent=false;'
+        'function show(){var s=Math.max(0,Math.floor(remain));var m=Math.floor(s/60);'
+        'el.textContent=(m<10?"0":"")+m+":"+(s%%60<10?"0":"")+(s%%60);}'
+        'function tick(){show();if(remain<=0){if(!sent){sent=true;form.submit();}return;}'
+        'remain-=1;setTimeout(tick,1000);}tick();'
+        'window.addEventListener("beforeunload",function(e){if(!sent){e.preventDefault();e.returnValue="";}});'
+        '})();</script>'
+        % (html.escape(str(exam.get('title', '考试'))),
+           html.escape('%d 分钟' % int(exam.get('duration') or 0)),
+           html.escape(str(sub.get('name', ''))),
+           html.escape(str(sub.get('student_no', '')) or '未填学号'),
+           qhtml, max(0, int(remaining)))
+    )
+    return _exam_html_page(str(exam.get('title', '考试')), body)
+
+
+def _exam_submitted_html(exam, sub):
+    body = (
+        '<div class="notice"><h1>✓ 试卷已提交</h1>'
+        '<p>%s · 提交时间：%s</p>'
+        '<p>客观题已自动评分，问答题等待教师评分。</p>'
+        '<p><span class="badge">已提交</span></p></div>'
+        % (html.escape(str(exam.get('title', '考试'))), html.escape(_exam_time_text(sub.get('submitted_at'))))
+    )
+    return _exam_html_page('试卷已提交', body)
+
+
+def _exam_closed_html():
+    body = ('<div class="notice"><h1>考试未开放</h1><p>这场考试尚未开始，或者已经结束。</p></div>')
+    return _exam_html_page('考试未开放', body)
+
+
+class _ExamRequestHandler(http.server.BaseHTTPRequestHandler):
+    server_version = 'JiYuLocalExam/1.0'
+
+    def log_message(self, fmt, *args):
+        try:
+            logger.debug('[考试网页] ' + fmt, *args)
+        except Exception:
+            pass
+
+    def _srv(self):
+        return self.server.exam_server
+
+    def _cookie_sid(self):
+        raw = self.headers.get('Cookie', '')
+        m = re.search(r'(?:^|;\s*)jy_exam_sid=([A-Za-z0-9_\-]+)', raw)
+        return m.group(1) if m else None
+
+    def _send(self, code, text, content_type='text/html; charset=utf-8', extra_headers=None):
+        data = text.encode('utf-8') if isinstance(text, str) else text
+        self.send_response(code)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        for key, value in (extra_headers or []):
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
+    def _redirect(self, location, cookie=None):
+        self.send_response(303)
+        self.send_header('Location', location)
+        if cookie:
+            self.send_header('Set-Cookie', cookie + '; Path=/; HttpOnly; SameSite=Lax')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def _read_form(self):
+        try:
+            length = int(self.headers.get('Content-Length', '0') or '0')
+        except ValueError:
+            length = 0
+        if length < 0 or length > 1024 * 1024:
+            return None
+        return urllib.parse.parse_qs(self.rfile.read(length).decode('utf-8', 'replace'),
+                                     keep_blank_values=True)
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == '/favicon.ico':
+            self._send(204, b'', 'image/x-icon')
+            return
+        if path not in ('/', '/index.html'):
+            self._send(404, 'Not Found', 'text/plain; charset=utf-8')
+            return
+        srv = self._srv()
+        sid = self._cookie_sid()
+        with srv.lock:
+            sub = srv.submissions.get(sid) if sid else None
+            if sub is not None and sub.get('submitted'):
+                page = _exam_submitted_html(srv.exam, sub)
+            elif srv.is_open():
+                if sub is not None:
+                    page = _exam_paper_html(srv.exam, sub, srv.remaining())
+                else:
+                    page = _exam_identity_html(srv.exam)
+            else:
+                page = _exam_closed_html()
+        self._send(200, page)
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        form = self._read_form()
+        if form is None:
+            self._send(413, 'Request too large', 'text/plain; charset=utf-8')
+            return
+        srv = self._srv()
+        if path == '/start':
+            if not srv.is_open():
+                self._send(200, _exam_closed_html())
+                return
+            name = (form.get('name') or [''])[0]
+            student_no = (form.get('student_no') or [''])[0]
+            try:
+                sid = srv.create_submission(name, student_no)
+            except ValueError as e:
+                self._send(400, '<h1>%s</h1>' % html.escape(str(e)))
+                return
+            self._redirect('/', 'jy_exam_sid=' + sid)
+            return
+        if path == '/submit':
+            sid = self._cookie_sid()
+            if not sid:
+                self._redirect('/')
+                return
+            with srv.lock:
+                sub = srv.submissions.get(sid)
+                if sub is None:
+                    self._redirect('/')
+                    return
+                if sub.get('submitted'):
+                    page = _exam_submitted_html(srv.exam, sub)
+                    self._send(200, page)
+                    return
+                if not srv.is_open():
+                    self._send(200, _exam_closed_html())
+                    return
+                questions = srv.exam.get('questions', [])
+                answers = {}
+                for i, q in enumerate(questions):
+                    key = 'q_%d' % i
+                    vals = form.get(key, [])
+                    if q.get('type') == 'multiple':
+                        answers[str(i)] = vals
+                    else:
+                        answers[str(i)] = vals[0] if vals else ''
+                ok, message = srv.submit(sid, answers)
+            if not ok:
+                self._send(200, _exam_html_page('提交失败', '<div class="notice"><h1>提交失败</h1><p>%s</p></div>' % html.escape(message)))
+                return
+            self._redirect('/')
+            return
+        self._send(404, 'Not Found', 'text/plain; charset=utf-8')
+
+
+def _exam_ishint(qtype):
+    return {
+        'single': '答案填一个选项字母，例如 A',
+        'multiple': '答案填多个选项字母，例如 ABD',
+        'truefalse': '选项固定为“正确/错误”；答案填 A（正确）或 B（错误）',
+        'fill': '答案可用 | 分隔多个可接受写法，例如 北京|北京市',
+        'essay': '填写参考答案，供教师评分时参考；问答题不自动判分',
+    }.get(qtype, '')
+
+
+def _exam_student_answer_text(q, raw):
+    qtype = q.get('type')
+    if not raw:
+        return '（未作答）'
+    if qtype == 'truefalse':
+        options = ['正确', '错误']
+        letters = _exam_normalize_answer(raw)
+        return '；'.join('%s. %s' % (ch, options[ord(ch) - 65]) for ch in letters if 'A' <= ch <= 'B') or '（未作答）'
+    if qtype in ('single', 'multiple'):
+        options = q.get('options') or []
+        letters = _exam_normalize_answer(raw)
+        parts = []
+        for ch in letters:
+            idx = ord(ch) - 65
+            if 0 <= idx < len(options):
+                parts.append('%s. %s' % (ch, options[idx]))
+            else:
+                parts.append(ch)
+        return '；'.join(parts) or '（未作答）'
+    return str(raw)
+
+
+class ExamEditorWindow(tk.Toplevel):
+    """本地试卷编辑器（不是极域官方 .qiz 编辑器）。"""
+
+    def __init__(self, app, exam=None, on_saved=None):
+        super().__init__(app.root)
+        self.app = app
+        self.on_saved = on_saved
+        self.closed = False
+        self.loading = False
+        self.current = -1
+        self.exam_id = (exam or {}).get('id')
+        self.created_at = (exam or {}).get('created_at') or _exam_now()
+        questions = copy.deepcopy((exam or {}).get('questions') or [])
+        if not questions:
+            questions = [_exam_default_question()]
+        for q in questions:
+            q.setdefault('id', uuid.uuid4().hex)
+            q.setdefault('type', 'single')
+            q.setdefault('title', '')
+            q.setdefault('options', [])
+            q.setdefault('answer', '')
+            q.setdefault('score', 5)
+        self.questions = questions
+        self._initial_title = str((exam or {}).get('title') or '')
+        self._initial_duration = str((exam or {}).get('duration') or 30)
+        self.configure(bg='#F0F0F0')
+        self.title(('编辑试卷' if exam and exam.get('id') else '创建试卷') + ' - ' + APP_TITLE)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self._build_ui()
+        self._refresh_list(0)
+        _center_window(self, app.root, 1020, 730)
+        self.bind('<Escape>', lambda e: self.close())
+
+    def _text(self, parent, height=4, **kwargs):
+        txt = tk.Text(parent, height=height, wrap='word', bd=0, bg='#F7F9FB',
+                      fg='#26384C', font=FONTS.get('text'), padx=9, pady=7,
+                      highlightthickness=1, highlightbackground='#C9D3DD',
+                      highlightcolor=C_BLUE, relief='flat', undo=True,
+                      insertbackground='#333333', **kwargs)
+        return txt
+
+    def _build_ui(self):
+        header = tk.Frame(self, bg=C_WHITE)
+        header.pack(fill='x')
+        tk.Label(header, text=('编辑试卷' if self.exam_id else '创建试卷'), bg=C_WHITE, fg='#2B4C6F',
+                 font=FONTS.get('heading')).pack(side='left', padx=16, pady=10)
+        tk.Label(header, text='本地网页考试试卷（不兼容极域官方 .qiz 格式）',
+                 bg=C_WHITE, fg='#8A8F96', font=FONTS.get('small')).pack(side='left', pady=12)
+        tk.Frame(self, bg='#DDDDDD', height=1).pack(fill='x')
+
+        top = tk.Frame(self, bg='#F0F0F0')
+        top.pack(fill='x', padx=14, pady=(12, 6))
+        tk.Label(top, text='试卷名称：', bg='#F0F0F0', font=FONTS.get('body')).pack(side='left')
+        self.title_var = tk.StringVar(value=self._initial_title)
+        name_entry = tk.Entry(top, textvariable=self.title_var, font=FONTS.get('text'), width=35)
+        _style_entry(name_entry)
+        name_entry.pack(side='left', padx=(4, 20), ipady=4)
+        tk.Label(top, text='考试时间（分钟）：', bg='#F0F0F0', font=FONTS.get('body')).pack(side='left')
+        self.duration_var = tk.StringVar(value=self._initial_duration)
+        dur_entry = tk.Entry(top, textvariable=self.duration_var, font=FONTS.get('text'), width=6)
+        _style_entry(dur_entry)
+        dur_entry.pack(side='left', padx=(4, 20), ipady=4)
+        self.total_label = tk.Label(top, text='', bg='#F0F0F0', fg='#66788D', font=FONTS.get('small'))
+        self.total_label.pack(side='left')
+
+        body = tk.Frame(self, bg='#F0F0F0')
+        body.pack(fill='both', expand=True, padx=14, pady=(0, 10))
+        left = tk.Frame(body, bg=C_WHITE, width=260, highlightbackground='#D5D9DD', highlightthickness=1)
+        left.pack(side='left', fill='y', padx=(0, 12))
+        left.pack_propagate(False)
+        tk.Label(left, text='题目列表', bg=C_WHITE, fg='#2B4C6F', font=FONTS.get('body_b'),
+                 anchor='w').pack(fill='x', padx=12, pady=(10, 6))
+        self.qlist = tk.Listbox(left, bd=0, highlightthickness=0, activestyle='none',
+                                font=FONTS.get('small'), bg='#FBFDFF', fg='#26384C',
+                                selectbackground='#CFE4F7', selectforeground='#1F3B57',
+                                exportselection=False)
+        self.qlist.pack(fill='both', expand=True, padx=8, pady=(0, 6))
+        self.qlist.bind('<<ListboxSelect>>', self._on_select)
+        qbtns = tk.Frame(left, bg=C_WHITE)
+        qbtns.pack(fill='x', padx=8, pady=(0, 10))
+        for text, command in (('添加', self._add_question), ('删除', self._delete_question),
+                              ('上移', lambda: self._move_question(-1)), ('下移', lambda: self._move_question(1))):
+            HoverButton(qbtns, text=text, command=command, font=FONTS.get('small'), bg='#F0F0F0',
+                        hover_bg='#E3EEF8', fg='#444444', padx=8, pady=3,
+                        border_color='#C9D3DD').pack(side='left', padx=(0, 4))
+
+        right = tk.Frame(body, bg=C_WHITE, highlightbackground='#D5D9DD', highlightthickness=1)
+        right.pack(side='left', fill='both', expand=True)
+        form = tk.Frame(right, bg=C_WHITE)
+        form.pack(fill='both', expand=True, padx=16, pady=12)
+        row = tk.Frame(form, bg=C_WHITE)
+        row.pack(fill='x', pady=(0, 8))
+        tk.Label(row, text='题型：', bg=C_WHITE, font=FONTS.get('body')).pack(side='left')
+        self.type_var = tk.StringVar(value='单选题')
+        self.type_combo = ttk.Combobox(row, textvariable=self.type_var, state='readonly',
+                                       values=EXAM_TYPE_VALUES, width=12, font=FONTS.get('body'))
+        self.type_combo.pack(side='left', padx=(4, 20))
+        self.type_combo.bind('<<ComboboxSelected>>', lambda e: self._on_type_changed())
+        tk.Label(row, text='分值：', bg=C_WHITE, font=FONTS.get('body')).pack(side='left')
+        self.score_var = tk.StringVar(value='5')
+        self.score_entry = tk.Entry(row, textvariable=self.score_var, font=FONTS.get('text'), width=8)
+        _style_entry(self.score_entry)
+        self.score_entry.pack(side='left', padx=(4, 0), ipady=3)
+
+        tk.Label(form, text='题干', bg=C_WHITE, fg='#66788D', font=FONTS.get('small'),
+                 anchor='w').pack(fill='x', pady=(4, 3))
+        self.qtext = self._text(form, height=5)
+        self.qtext.pack(fill='x', pady=(0, 9))
+        tk.Label(form, text='选项（每行一个，仅单选题/多选题使用）', bg=C_WHITE, fg='#66788D',
+                 font=FONTS.get('small'), anchor='w').pack(fill='x', pady=(0, 3))
+        self.otext = self._text(form, height=6)
+        self.otext.pack(fill='x', pady=(0, 9))
+        tk.Label(form, text='参考答案', bg=C_WHITE, fg='#66788D', font=FONTS.get('small'),
+                 anchor='w').pack(fill='x', pady=(0, 3))
+        self.answer_var = tk.StringVar()
+        self.answer_entry = tk.Entry(form, textvariable=self.answer_var, font=FONTS.get('text'))
+        _style_entry(self.answer_entry)
+        self.answer_entry.pack(fill='x', ipady=4)
+        self.hint_label = tk.Label(form, text='', bg=C_WHITE, fg='#8A8F96', font=FONTS.get('small'),
+                                   anchor='w', justify='left', wraplength=600)
+        self.hint_label.pack(fill='x', pady=(6, 0))
+
+        bottom = tk.Frame(self, bg='#F0F0F0')
+        bottom.pack(fill='x', padx=14, pady=(0, 12))
+        HoverButton(bottom, text='保存试卷', font=FONTS.get('body'), bg='#F7FBFF',
+                    hover_bg=C_BLUE_LIGHT, fg='#1F5FA8', padx=18, pady=5,
+                    border_color='#7AA7D4', command=self._save_exam).pack(side='right')
+        HoverButton(bottom, text='取消', font=FONTS.get('body'), bg='#F0F0F0',
+                    hover_bg='#E3EEF8', fg='#444444', padx=18, pady=5,
+                    border_color='#C9D3DD', command=self.close).pack(side='right', padx=(0, 8))
+
+    def _exam_title(self):
+        return ''
+
+    def _exam_duration(self):
+        return '30'
+
+    def _set_text(self, widget, value):
+        widget.delete('1.0', 'end')
+        widget.insert('1.0', value)
+
+    def _get_text(self, widget):
+        return widget.get('1.0', 'end').strip()
+
+    def _on_type_changed(self):
+        if self.loading:
+            return
+        label = self.type_var.get()
+        qtype = EXAM_LABEL_TYPES.get(label, 'single')
+        self.hint_label.configure(text=_exam_ishint(qtype))
+        if qtype == 'truefalse':
+            self._set_text(self.otext, '正确\n错误')
+        elif qtype in ('single', 'multiple'):
+            if self._get_text(self.otext) in ('正确\n错误', '正确\r\n错误', ''):
+                self._set_text(self.otext, '选项 A\n选项 B\n选项 C\n选项 D')
+
+    def _on_select(self, _event=None):
+        sel = self.qlist.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        if idx == self.current:
+            return
+        self._commit_current()
+        self.current = idx
+        self._load_question(idx)
+
+    def _commit_current(self):
+        if self.current < 0 or self.current >= len(self.questions):
+            return
+        q = self.questions[self.current]
+        qtype = EXAM_LABEL_TYPES.get(self.type_var.get(), 'single')
+        q['type'] = qtype
+        q['title'] = self._get_text(self.qtext)
+        if qtype == 'truefalse':
+            q['options'] = ['正确', '错误']
+        elif qtype in ('single', 'multiple'):
+            q['options'] = [x.strip() for x in self._get_text(self.otext).splitlines() if x.strip()]
+        else:
+            q['options'] = []
+        ans = self.answer_var.get().strip()
+        if qtype in ('single', 'multiple'):
+            ans = _exam_normalize_answer(ans)
+        elif qtype == 'truefalse':
+            a = ans.strip()
+            if a in ('正确', 'A', 'a'):
+                ans = 'A'
+            elif a in ('错误', 'B', 'b'):
+                ans = 'B'
+            else:
+                ans = _exam_normalize_answer(a)
+        q['answer'] = ans
+        try:
+            q['score'] = float(self.score_var.get().strip())
+        except ValueError:
+            q['score'] = 0.0
+        q.setdefault('id', uuid.uuid4().hex)
+
+    def _load_question(self, idx):
+        if idx < 0 or idx >= len(self.questions):
+            return
+        q = self.questions[idx]
+        self.current = idx
+        self.loading = True
+        qtype = q.get('type') or 'single'
+        self.type_var.set(EXAM_TYPE_LABELS.get(qtype, '单选题'))
+        score = q.get('score', 5)
+        try:
+            score_text = ('%g' % float(score))
+        except (TypeError, ValueError):
+            score_text = '0'
+        self.score_var.set(score_text)
+        self._set_text(self.qtext, str(q.get('title', '')))
+        if qtype == 'truefalse':
+            self._set_text(self.otext, '正确\n错误')
+        elif qtype in ('single', 'multiple'):
+            self._set_text(self.otext, '\n'.join(q.get('options') or []))
+        else:
+            self._set_text(self.otext, '')
+        self.answer_var.set(str(q.get('answer', '') or ''))
+        self.hint_label.configure(text=_exam_ishint(qtype))
+        self.loading = False
+
+    def _refresh_list(self, select=None):
+        self.qlist.delete(0, 'end')
+        for i, q in enumerate(self.questions):
+            title = str(q.get('title', '')).replace('\n', ' ').strip()
+            if len(title) > 26:
+                title = title[:25] + '…'
+            label = '%d. [%s] %s' % (i + 1, EXAM_TYPE_LABELS.get(q.get('type'), '题目'), title or '（未填写）')
+            self.qlist.insert('end', label)
+        total = 0.0
+        for q in self.questions:
+            try:
+                total += float(q.get('score') or 0)
+            except (TypeError, ValueError):
+                pass
+        self.total_label.configure(text='共 %d 题 · 总分 %g' % (len(self.questions), total))
+        if select is None:
+            select = self.current
+        if not self.questions:
+            self.current = -1
+            self.loading = True
+            self.type_var.set('单选题')
+            self.score_var.set('5')
+            self._set_text(self.qtext, '')
+            self._set_text(self.otext, '')
+            self.answer_var.set('')
+            self.loading = False
+            return
+        select = max(0, min(int(select), len(self.questions) - 1))
+        self.qlist.selection_clear(0, 'end')
+        self.qlist.selection_set(select)
+        self.qlist.see(select)
+        self.current = select
+        self._load_question(select)
+
+    def _add_question(self):
+        self._commit_current()
+        self.questions.append(_exam_default_question())
+        self._refresh_list(len(self.questions) - 1)
+
+    def _delete_question(self):
+        sel = self.qlist.curselection()
+        if not sel:
+            OfficialDialog.alert(self, '请先选择要删除的题目。', kind='info')
+            return
+        if len(self.questions) <= 1:
+            OfficialDialog.alert(self, '试卷至少需要保留一道题目。', kind='info')
+            return
+        idx = sel[0]
+        del self.questions[idx]
+        self.current = min(idx, len(self.questions) - 1)
+        self._refresh_list(self.current)
+
+    def _move_question(self, delta):
+        sel = self.qlist.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        new = idx + delta
+        if new < 0 or new >= len(self.questions):
+            return
+        self._commit_current()
+        self.questions[idx], self.questions[new] = self.questions[new], self.questions[idx]
+        self._refresh_list(new)
+
+    def _validate_exam(self):
+        title = self.title_var.get().strip()
+        if not title:
+            return '请输入试卷名称。'
+        try:
+            duration = int(self.duration_var.get().strip())
+        except ValueError:
+            return '考试时间必须是 1 到 999 之间的整数分钟。'
+        if duration < 1 or duration > 999:
+            return '考试时间必须在 1 到 999 分钟之间。'
+        if not self.questions:
+            return '试卷至少需要一道题目。'
+        for i, q in enumerate(self.questions):
+            label = '第 %d 题' % (i + 1)
+            if not str(q.get('title', '')).strip():
+                return '请填写%s的题干。' % label
+            try:
+                score = float(q.get('score') or 0)
+            except (TypeError, ValueError):
+                score = 0
+            if score <= 0:
+                return '%s的分值必须大于 0。' % label
+            qtype = q.get('type')
+            answer = str(q.get('answer') or '').strip()
+            if qtype in ('single', 'multiple'):
+                opts = q.get('options') or []
+                if len(opts) < 2:
+                    return '%s至少需要两个选项。' % label
+                allowed = ''.join(chr(65 + j) for j in range(len(opts)))
+                letters = _exam_normalize_answer(answer)
+                if not letters or any(ch not in allowed for ch in letters):
+                    return '%s的参考答案不在选项字母范围内。' % label
+                if qtype == 'single' and len(set(letters)) != 1:
+                    return '%s是单选题，参考答案只能填一个选项字母。' % label
+            elif qtype == 'truefalse':
+                if answer not in ('A', 'B'):
+                    return '%s是判断题，参考答案必须填 A 或 B。' % label
+            elif qtype == 'fill' and not answer:
+                return '%s是填空题，请填写参考答案。' % label
+        return None
+
+    def _save_exam(self):
+        self._commit_current()
+        error = self._validate_exam()
+        if error:
+            OfficialDialog.alert(self, error, kind='error')
+            return
+        exam = {
+            'id': self.exam_id,
+            'title': self.title_var.get().strip(),
+            'duration': int(self.duration_var.get().strip()),
+            'questions': copy.deepcopy(self.questions),
+            'created_at': self.created_at,
+            'source': 'local',
+        }
+        try:
+            saved = EXAM_STORE.save_exam(exam)
+        except Exception as e:
+            OfficialDialog.alert(self, '保存试卷失败：%s' % e, kind='error')
+            return
+        self.exam_id = saved['id']
+        if self.on_saved is not None:
+            try:
+                self.on_saved(saved)
+            except Exception:
+                logger.exception('[考试] 保存回调失败')
+        OfficialDialog.alert(self, '试卷已保存。', kind='info')
+        self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if getattr(self.app, 'exam_editor_window', None) is self:
+            self.app.exam_editor_window = None
+
+
+class ExamGradeWindow(tk.Toplevel):
+    def __init__(self, parent, server, sid, on_saved=None):
+        super().__init__(parent)
+        self.parent = parent
+        self.server = server
+        self.sid = sid
+        self.on_saved = on_saved
+        self.closed = False
+        self.score_vars = []
+        self._build()
+        self.title('评分 - ' + APP_TITLE)
+
+    def _build(self):
+        snap = self.server.snapshot()
+        sub = next((x for x in snap['submissions'] if x['sid'] == self.sid), None)
+        if sub is None:
+            self.closed = True
+            self.destroy()
+            return
+        self.sub = sub
+        self.exam = snap['exam']
+        self.configure(bg='#F0F0F0')
+        self.title('评分 - ' + str(self.exam.get('title', '考试')))
+        self.geometry('760x650')
+        header = tk.Frame(self, bg=C_WHITE)
+        header.pack(fill='x')
+        tk.Label(header, text='评分 · %s' % sub.get('name', ''), bg=C_WHITE, fg='#2B4C6F',
+                 font=FONTS.get('heading')).pack(side='left', padx=16, pady=10)
+        tk.Label(header, text='学号：%s' % (sub.get('student_no') or '—'), bg=C_WHITE,
+                 fg='#8A8F96', font=FONTS.get('small')).pack(side='left', pady=12)
+        tk.Frame(self, bg='#DDDDDD', height=1).pack(fill='x')
+
+        bottom = tk.Frame(self, bg='#F0F0F0')
+        bottom.pack(side='bottom', fill='x', padx=14, pady=12)
+        HoverButton(bottom, text='保存评分', font=FONTS.get('body'), bg='#F7FBFF',
+                    hover_bg=C_BLUE_LIGHT, fg='#1F5FA8', padx=18, pady=5,
+                    border_color='#7AA7D4', command=self._save).pack(side='right')
+        HoverButton(bottom, text='关闭', font=FONTS.get('body'), bg='#F0F0F0',
+                    hover_bg='#E3EEF8', fg='#444444', padx=18, pady=5,
+                    border_color='#C9D3DD', command=self.close).pack(side='right', padx=(0, 8))
+
+        holder = tk.Frame(self, bg='#F0F0F0')
+        holder.pack(side='top', fill='both', expand=True, padx=14, pady=(10, 0))
+        canvas = tk.Canvas(holder, bg='#F0F0F0', highlightthickness=0)
+        scroll = ttk.Scrollbar(holder, orient='vertical', command=canvas.yview)
+        self.inner = tk.Frame(canvas, bg='#F0F0F0')
+        inner_id = canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        scroll.pack(side='right', fill='y')
+        self.inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(inner_id, width=e.width))
+
+        for i, q in enumerate(self.exam.get('questions', [])):
+            card = tk.Frame(self.inner, bg=C_WHITE, highlightbackground='#D5D9DD',
+                            highlightthickness=1)
+            card.pack(fill='x', pady=(0, 8))
+            pad = tk.Frame(card, bg=C_WHITE)
+            pad.pack(fill='x', padx=12, pady=9)
+            tk.Label(pad, text='%d. [%s] %s（%g 分）' % (
+                i + 1, EXAM_TYPE_LABELS.get(q.get('type'), '题目'),
+                str(q.get('title', '')).replace('\n', ' '), float(q.get('score') or 0)),
+                bg=C_WHITE, fg='#26384C', font=FONTS.get('body_b'), anchor='w',
+                justify='left', wraplength=670).pack(fill='x')
+            ans = _exam_student_answer_text(q, self.sub.get('answers', {}).get(str(i), ''))
+            ref = str(q.get('answer', '') or '')
+            tk.Label(pad, text='学生答案：' + ans, bg=C_WHITE, fg='#2B4C6F',
+                     font=FONTS.get('small'), anchor='w', justify='left',
+                     wraplength=670).pack(fill='x', pady=(5, 2))
+            if q.get('type') == 'essay' and ref:
+                tk.Label(pad, text='参考答案：' + ref, bg=C_WHITE, fg='#8A8F96',
+                         font=FONTS.get('small'), anchor='w', justify='left',
+                         wraplength=670).pack(fill='x', pady=(0, 2))
+            row = tk.Frame(pad, bg=C_WHITE)
+            row.pack(fill='x', pady=(5, 0))
+            tk.Label(row, text='得分：', bg=C_WHITE, font=FONTS.get('small')).pack(side='left')
+            var = tk.StringVar()
+            score = self.sub.get('scores', [None] * len(self.exam.get('questions', [])))[i]
+            if score is not None:
+                try:
+                    var.set('%g' % float(score))
+                except (TypeError, ValueError):
+                    var.set('')
+            entry = tk.Entry(row, textvariable=var, width=8, font=FONTS.get('text'))
+            _style_entry(entry)
+            entry.pack(side='left', padx=(4, 4), ipady=2)
+            tk.Label(row, text='/ %g' % float(q.get('score') or 0), bg=C_WHITE,
+                     fg='#8A8F96', font=FONTS.get('small')).pack(side='left')
+            self.score_vars.append((i, var, float(q.get('score') or 0)))
+
+        self._center_parent()
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self.bind('<Escape>', lambda e: self.close())
+        self.transient(self.parent)
+
+    def _center_parent(self):
+        try:
+            self.update_idletasks()
+            px, py = self.parent.winfo_rootx(), self.parent.winfo_rooty()
+            pw, ph = self.parent.winfo_width(), self.parent.winfo_height()
+            self.geometry('+%d+%d' % (px + max(0, (pw - 760) // 2), py + max(0, (ph - 650) // 2)))
+        except Exception:
+            pass
+
+    def _save(self):
+        scores = []
+        for i, var, maximum in self.score_vars:
+            text = var.get().strip()
+            if not text:
+                text = '0'
+            try:
+                value = float(text)
+            except ValueError:
+                OfficialDialog.alert(self, '第 %d 题分数不是有效数字。' % (i + 1), kind='error')
+                return
+            if value < 0 or value > maximum + 1e-6:
+                OfficialDialog.alert(self, '第 %d 题分数应在 0 到 %g 之间。' % (i + 1, maximum), kind='error')
+                return
+            scores.append(value)
+        ok, message = self.server.set_scores(self.sid, scores)
+        if not ok:
+            OfficialDialog.alert(self, message, kind='error')
+            return
+        if self.on_saved is not None:
+            try:
+                self.on_saved()
+            except Exception:
+                pass
+        OfficialDialog.alert(self, '评分已保存。', kind='info')
+        self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if getattr(self.parent, 'grade_window', None) is self:
+            self.parent.grade_window = None
+
+
+class ExamCenterWindow(tk.Toplevel):
+    """本地网页考试中心：选择试卷、开始/停止、查看提交、评分和导出。"""
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.closed = False
+        self.server = None
+        self.grade_window = None
+        self.exams = []
+        self.exam_ids = []
+        self._selected_exam_id = None
+        self._poll_id = None
+        self.configure(bg='#F0F0F0')
+        self.title('考试（本地网页） - ' + APP_TITLE)
+        self.protocol('WM_DELETE_WINDOW', self.close)
+        self._build_ui()
+        self._reload_exams()
+        self._poll()
+        _center_window(self, app.root, 1060, 720)
+        self.bind('<Escape>', lambda e: self.close())
+
+    def _build_ui(self):
+        header = tk.Frame(self, bg=C_WHITE)
+        header.pack(fill='x')
+        tk.Label(header, text='考试', bg=C_WHITE, fg='#2B4C6F',
+                 font=FONTS.get('heading')).pack(side='left', padx=16, pady=10)
+        tk.Label(header, text='本地网页考试 · 学生在浏览器答题（不兼容极域官方考试协议）',
+                 bg=C_WHITE, fg='#8A8F96', font=FONTS.get('small')).pack(side='left', pady=12)
+        tk.Frame(self, bg='#DDDDDD', height=1).pack(fill='x')
+
+        top = tk.Frame(self, bg='#F0F0F0')
+        top.pack(fill='x', padx=14, pady=(12, 6))
+        tk.Label(top, text='试卷：', bg='#F0F0F0', font=FONTS.get('body')).pack(side='left')
+        self.exam_combo = ttk.Combobox(top, state='readonly', width=54, font=FONTS.get('body'))
+        self.exam_combo.pack(side='left', padx=(4, 8))
+        self.exam_combo.bind('<<ComboboxSelected>>', lambda e: self._on_exam_selected())
+        self.refresh_btn = HoverButton(top, text='刷新', font=FONTS.get('body'), bg='#F0F0F0',
+                                       hover_bg='#E3EEF8', fg='#444444', padx=10, pady=4,
+                                       border_color='#C9D3DD', command=lambda: self._reload_exams(self._selected_exam_id))
+        self.refresh_btn.pack(side='left', padx=(0, 6))
+        self.edit_btn = HoverButton(top, text='编辑选中试卷', font=FONTS.get('body'), bg='#F0F0F0',
+                                    hover_bg='#E3EEF8', fg='#444444', padx=10, pady=4,
+                                    border_color='#C9D3DD', command=self._open_editor)
+        self.edit_btn.pack(side='left', padx=(0, 6))
+        self.new_btn = HoverButton(top, text='新建试卷...', font=FONTS.get('body'), bg='#F0F0F0',
+                                   hover_bg='#E3EEF8', fg='#444444', padx=10, pady=4,
+                                   border_color='#C9D3DD', command=self._new_exam)
+        self.new_btn.pack(side='left')
+
+        self.info_label = tk.Label(self, text='', bg='#F0F0F0', fg='#66788D',
+                                   font=FONTS.get('small'), anchor='w', justify='left')
+        self.info_label.pack(fill='x', padx=16, pady=(0, 6))
+        self.status_label = tk.Label(self, text='', bg='#F0F0F0', fg='#8A6A00',
+                                     font=FONTS.get('body'), anchor='w', justify='left')
+        self.status_label.pack(fill='x', padx=16, pady=(0, 4))
+
+        urlrow = tk.Frame(self, bg='#F0F0F0')
+        urlrow.pack(fill='x', padx=14, pady=(0, 6))
+        tk.Label(urlrow, text='学生访问网址：', bg='#F0F0F0', font=FONTS.get('body')).pack(side='left')
+        self.url_var = tk.StringVar()
+        url_entry = tk.Entry(urlrow, textvariable=self.url_var, state='readonly', font=FONTS.get('text'),
+                             readonlybackground='#F7F9FB', relief='flat', bd=0,
+                             highlightthickness=1, highlightbackground='#C9D3DD')
+        url_entry.pack(side='left', fill='x', expand=True, padx=(4, 8), ipady=3)
+        self.copy_btn = HoverButton(urlrow, text='复制网址', font=FONTS.get('small'), bg='#F0F0F0',
+                                    hover_bg='#E3EEF8', fg='#444444', padx=9, pady=3,
+                                    border_color='#C9D3DD', command=self._copy_url)
+        self.copy_btn.pack(side='left')
+
+        actions = tk.Frame(self, bg='#F0F0F0')
+        actions.pack(fill='x', padx=14, pady=(0, 8))
+        self.start_btn = HoverButton(actions, text='开始考试', font=FONTS.get('body'), bg='#F7FBFF',
+                                     hover_bg=C_BLUE_LIGHT, fg='#1F5FA8', padx=16, pady=5,
+                                     border_color='#7AA7D4', command=self._start_exam)
+        self.start_btn.pack(side='left', padx=(0, 8))
+        self.stop_btn = HoverButton(actions, text='停止考试并收卷', font=FONTS.get('body'), bg='#F0F0F0',
+                                    hover_bg='#E3EEF8', fg='#444444', padx=14, pady=5,
+                                    border_color='#C9D3DD', command=self._stop_exam)
+        self.stop_btn.pack(side='left', padx=(0, 8))
+        self.grade_btn = HoverButton(actions, text='给选中的学生评分', font=FONTS.get('body'),
+                                     bg='#F0F0F0', hover_bg='#E3EEF8', fg='#444444', padx=14, pady=5,
+                                     border_color='#C9D3DD', command=self._grade_selected)
+        self.grade_btn.pack(side='left', padx=(0, 8))
+        self.export_btn = HoverButton(actions, text='导出成绩 CSV', font=FONTS.get('body'),
+                                      bg='#F0F0F0', hover_bg='#E3EEF8', fg='#444444', padx=14, pady=5,
+                                      border_color='#C9D3DD', command=self._export_csv)
+        self.export_btn.pack(side='left')
+
+        table_frame = tk.Frame(self, bg=C_WHITE, highlightbackground='#D5D9DD', highlightthickness=1)
+        table_frame.pack(fill='both', expand=True, padx=14, pady=(0, 8))
+        columns = ('name', 'student_no', 'state', 'progress', 'submitted_at', 'score')
+        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=12)
+        for col, text, width in (('name', '姓名', 120), ('student_no', '学号', 100),
+                                 ('state', '状态', 90), ('progress', '已答', 60),
+                                 ('submitted_at', '提交时间', 150), ('score', '得分', 110)):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor='center' if col != 'name' else 'w')
+        scroll = ttk.Scrollbar(table_frame, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side='left', fill='both', expand=True, padx=(0, 0))
+        scroll.pack(side='right', fill='y')
+        self.tree.bind('<Double-1>', lambda e: self._grade_selected())
+
+        tk.Label(self, text='学生在同一局域网内用浏览器打开上面的网址；考试结束后结果会自动保存到 exams/results/。',
+                 bg='#F0F0F0', fg='#8A8F96', font=FONTS.get('small')).pack(fill='x', padx=16, pady=(0, 8))
+        self._refresh_controls()
+
+    def _reload_exams(self, preserve=None):
+        self.exams = EXAM_STORE.list_exams()
+        self.exam_ids = [e.get('id') for e in self.exams]
+        labels = []
+        for e in self.exams:
+            labels.append('%s（%d 题 / %s 分钟）' % (
+                e.get('title') or '未命名试卷', len(e.get('questions') or []),
+                e.get('duration') or 0))
+        self.exam_combo['values'] = labels
+        current_id = preserve or self._selected_exam_id
+        if current_id in self.exam_ids:
+            idx = self.exam_ids.index(current_id)
+        elif self.exam_ids:
+            idx = 0
+        else:
+            idx = -1
+        if idx >= 0:
+            self.exam_combo.current(idx)
+            self._selected_exam_id = self.exam_ids[idx]
+        else:
+            self.exam_combo.set('')
+            self._selected_exam_id = None
+        self._on_exam_selected()
+
+    def _selected_exam(self):
+        idx = self.exam_combo.current()
+        if idx < 0 or idx >= len(self.exams):
+            return None
+        return self.exams[idx]
+
+    def _on_exam_selected(self):
+        idx = self.exam_combo.current()
+        if 0 <= idx < len(self.exams):
+            self._selected_exam_id = self.exams[idx].get('id')
+            exam = self.exams[idx]
+            total = 0.0
+            for q in exam.get('questions', []):
+                try:
+                    total += float(q.get('score') or 0)
+                except (TypeError, ValueError):
+                    pass
+            self.info_label.configure(text='%s · %d 题 · %s 分钟 · 总分 %g' % (
+                exam.get('title') or '未命名试卷', len(exam.get('questions') or []),
+                exam.get('duration') or 0, total))
+        else:
+            self._selected_exam_id = None
+            self.info_label.configure(text='还没有试卷。请点击“新建试卷”创建一份本地试卷。')
+        self._refresh_controls()
+
+    def _refresh_controls(self):
+        has_exam = self._selected_exam() is not None
+        has_server = self.server is not None
+        active = has_server and self.server.active
+        subs = []
+        if has_server:
+            try:
+                subs = self.server.snapshot()['submissions']
+            except Exception:
+                subs = []
+        self.exam_combo.configure(state='disabled' if has_server else 'readonly')
+        self.refresh_btn.set_enabled(not active)
+        self.edit_btn.set_enabled(not has_server and has_exam)
+        self.new_btn.set_enabled(not has_server)
+        self.start_btn.set_enabled(not has_server and has_exam)
+        self.stop_btn.set_enabled(active)
+        self.grade_btn.set_enabled(bool(subs))
+        self.export_btn.set_enabled(bool(subs))
+        self.copy_btn.set_enabled(has_server)
+
+    def _copy_url(self):
+        if self.server is None or not self.server.url:
+            OfficialDialog.alert(self, '请先开始考试。', kind='info')
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self.server.url)
+            OfficialDialog.alert(self, '学生访问网址已复制。\n\n' + self.server.url, kind='info')
+        except Exception as e:
+            OfficialDialog.alert(self, '复制失败：%s' % e, kind='error')
+
+    def _start_exam(self):
+        if self.server is not None:
+            OfficialDialog.alert(self, '当前窗口已有考试会话。请关闭并重新打开考试中心后再开始新考试。', kind='info')
+            return
+        exam = self._selected_exam()
+        if exam is None:
+            OfficialDialog.alert(self, '请先选择或创建一份试卷。', kind='info')
+            return
+        if not exam.get('questions'):
+            OfficialDialog.alert(self, '试卷没有题目，无法开始考试。', kind='error')
+            return
+        try:
+            server = ExamServer(exam, EXAM_STORE, base_port=EXAM_HTTP_PORT, url_host=ip)
+            url = server.start_http()
+        except Exception as e:
+            OfficialDialog.alert(self, '启动考试网页失败：%s' % e, kind='error')
+            logger.error('[考试] 启动网页服务失败：%s', e, exc_info=True)
+            return
+        self.server = server
+        self.url_var.set(url)
+        logger.info('[考试] 开始本地网页考试：%s，%s', exam.get('title'), url)
+        self._refresh_controls()
+        self._refresh_table(server.snapshot())
+        self._update_status(server.snapshot())
+
+    def _stop_exam(self):
+        if self.server is None or not self.server.active:
+            return
+        if not OfficialDialog.confirm(self, '确定要停止考试并收卷吗？停止后学生将无法继续提交。', kind='question'):
+            return
+        try:
+            self.server.stop()
+        except Exception as e:
+            logger.error('[考试] 停止考试失败：%s', e, exc_info=True)
+        self._update_status(self.server.snapshot())
+        self._refresh_table(self.server.snapshot())
+        self._refresh_controls()
+        logger.info('[考试] 已停止考试')
+
+    def _open_editor(self):
+        if self.server is not None:
+            OfficialDialog.alert(self, '已有考试会话，不能编辑试卷。请关闭本窗口后重新打开。', kind='info')
+            return
+        exam = self._selected_exam()
+        if exam is None:
+            return
+        self.app.open_exam_editor(exam=copy.deepcopy(exam))
+
+    def _new_exam(self):
+        if self.server is not None:
+            OfficialDialog.alert(self, '已有考试会话，不能新建试卷。请关闭本窗口后重新打开。', kind='info')
+            return
+        self.app.open_exam_editor(exam=None)
+
+    def _on_exam_saved(self, exam):
+        self._reload_exams(preserve=exam.get('id'))
+
+    def _grade_selected(self):
+        if self.server is None:
+            OfficialDialog.alert(self, '请先开始并提交考试。', kind='info')
+            return
+        sel = self.tree.selection()
+        if not sel:
+            try:
+                focus = self.tree.focus()
+            except Exception:
+                focus = ''
+            if focus:
+                sel = (focus,)
+        if not sel:
+            OfficialDialog.alert(self, '请先在列表中选择一位学生。', kind='info')
+            return
+        if self.grade_window is not None:
+            try:
+                self.grade_window.lift()
+                return
+            except Exception:
+                self.grade_window = None
+        self.grade_window = ExamGradeWindow(self, self.server, sel[0], on_saved=self._refresh_table_from_server)
+
+    def _refresh_table_from_server(self):
+        if self.server is not None:
+            snap = self.server.snapshot()
+            self._refresh_table(snap)
+
+    def _update_status(self, snap):
+        if self.server is None:
+            self.status_label.configure(text='尚未开始考试。选择试卷后点击“开始考试”，然后把学生访问网址发给学生。')
+            self.url_var.set('')
+            return
+        self.url_var.set(self.server.url or '')
+        if snap.get('active'):
+            remain = snap.get('remaining', 0)
+            if remain > 0:
+                m, s = divmod(int(remain), 60)
+                self.status_label.configure(text='考试进行中 · 剩余 %02d:%02d · 已收到 %d 份答卷' % (
+                    m, s, len(snap.get('submissions', []))), fg='#1B7F4B')
+            else:
+                self.status_label.configure(text='考试时间已到（学生端已停止提交），请点击“停止考试并收卷”。', fg='#B33A34')
+        else:
+            self.status_label.configure(text='考试已结束，可以给选中的学生评分或导出成绩。', fg='#8A6A00')
+
+    def _refresh_table(self, snap):
+        try:
+            selected = self.tree.selection()
+        except Exception:
+            selected = ()
+        try:
+            self.tree.delete(*self.tree.get_children())
+        except Exception:
+            pass
+        for sub in sorted(snap.get('submissions', []), key=lambda s: (str(s.get('name', '')), str(s.get('student_no', '')))):
+            answers = sub.get('answers') or {}
+            answered = sum(1 for value in answers.values() if str(value).strip())
+            n = len(snap.get('exam', {}).get('questions', []))
+            submitted = bool(sub.get('submitted'))
+            pending = self.server.pending_grade(sub, n) if self.server is not None else False
+            state = '已提交' if submitted else '答题中'
+            if submitted and pending:
+                state = '待评分'
+            total = self.server.total_score(sub) if self.server is not None else 0
+            score_text = '—'
+            if submitted:
+                score_text = ('%g' % total) + ('（待评）' if pending else '')
+            self.tree.insert('', 'end', iid=sub['sid'], values=(
+                sub.get('name', ''), sub.get('student_no', ''), state,
+                '%d/%d' % (answered, n), _exam_time_text(sub.get('submitted_at')), score_text))
+        if selected:
+            for iid in selected:
+                try:
+                    if self.tree.exists(iid):
+                        self.tree.selection_add(iid)
+                except Exception:
+                    pass
+        self._update_status(snap)
+
+    def _export_csv(self):
+        if self.server is None:
+            OfficialDialog.alert(self, '还没有考试结果。', kind='info')
+            return
+        snap = self.server.snapshot()
+        if not snap.get('submissions'):
+            OfficialDialog.alert(self, '还没有学生提交答卷。', kind='info')
+            return
+        exam = snap.get('exam', {})
+        default = (exam.get('title') or '考试') + '-成绩.csv'
+        default = re.sub(r'[\\/:*?"<>|]', '_', default)
+        try:
+            path = filedialog.asksaveasfilename(
+                parent=self, title='导出成绩', defaultextension='.csv',
+                initialdir=EXAM_STORE.exports_dir, initialfile=default,
+                filetypes=[('CSV 文件', '*.csv'), ('所有文件', '*.*')])
+        except Exception as e:
+            OfficialDialog.alert(self, '打开保存对话框失败：%s' % e, kind='error')
+            return
+        if not path:
+            return
+        questions = exam.get('questions', [])
+        try:
+            with open(path, 'w', encoding='utf-8-sig', newline='') as fh:
+                writer = csv.writer(fh)
+                header = ['姓名', '学号', '状态', '提交时间', '总分']
+                header += ['第%d题得分' % (i + 1) for i in range(len(questions))]
+                writer.writerow(header)
+                for sub in snap.get('submissions', []):
+                    row = [sub.get('name', ''), sub.get('student_no', ''),
+                           '已提交' if sub.get('submitted') else '答题中',
+                           _exam_time_text(sub.get('submitted_at')),
+                           '%g' % self.server.total_score(sub)]
+                    scores = sub.get('scores') or [None] * len(questions)
+                    for i in range(len(questions)):
+                        value = scores[i] if i < len(scores) else None
+                        row.append('' if value is None else '%g' % float(value))
+                    writer.writerow(row)
+        except Exception as e:
+            OfficialDialog.alert(self, '导出成绩失败：%s' % e, kind='error')
+            return
+        OfficialDialog.alert(self, '成绩已导出：\n' + path, kind='info')
+
+    def _poll(self):
+        if self.closed:
+            return
+        try:
+            if self.server is not None:
+                snap = self.server.snapshot()
+                self._refresh_table(snap)
+                self._refresh_controls()
+        except Exception:
+            logger.error('[考试窗口] 刷新失败：%s', _traceback.format_exc())
+        try:
+            self._poll_id = self.after(500, self._poll)
+        except Exception:
+            pass
+
+    def close(self):
+        if self.closed:
+            return
+        if self.server is not None and self.server.active:
+            if not getattr(self.app, 'closing', False):
+                if not OfficialDialog.confirm(self, '考试正在进行中，关闭窗口将停止考试。确定关闭吗？', kind='question'):
+                    return
+            try:
+                self.server.stop()
+            except Exception:
+                pass
+        self.closed = True
+        try:
+            if self._poll_id is not None:
+                self.after_cancel(self._poll_id)
+        except Exception:
+            pass
+        if self.grade_window is not None:
+            try:
+                self.grade_window.close()
+            except Exception:
+                pass
+            self.grade_window = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if getattr(self.app, 'exam_window', None) is self:
+            self.app.exam_window = None
+
+
+# -------------------- 接入 TeacherGui --------------------
+def _gui_open_exam_editor(self, exam=None):
+    if getattr(self, 'exam_editor_window', None) is not None:
+        try:
+            self.exam_editor_window.lift()
+            self.exam_editor_window.focus_set()
+            return
+        except Exception:
+            self.exam_editor_window = None
+    self.exam_editor_window = ExamEditorWindow(self, exam=exam, on_saved=self._exam_editor_saved)
+
+
+def _gui_exam_editor_saved(self, exam):
+    win = getattr(self, 'exam_window', None)
+    if win is not None:
+        try:
+            win._on_exam_saved(exam)
+        except Exception:
+            pass
+
+
+def _gui_open_exam_window(self):
+    if getattr(self, 'exam_window', None) is not None:
+        try:
+            self.exam_window.lift()
+            self.exam_window.focus_set()
+            return
+        except Exception:
+            self.exam_window = None
+    self.exam_window = ExamCenterWindow(self)
+
+
+TeacherGui.open_exam_editor = _gui_open_exam_editor
+TeacherGui._exam_editor_saved = _gui_exam_editor_saved
+TeacherGui.open_exam_window = _gui_open_exam_window
 
 
 # -------------------- 软件激活（后端激活 + 启动强制门禁） --------------------
