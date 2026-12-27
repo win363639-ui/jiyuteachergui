@@ -605,7 +605,7 @@
 <div class="update-strip" id="updateStrip">
   <div class="container">
     <span class="u-tag"><i class="dot"></i>更新</span>
-    <span class="u-text">2026-12-26 · 新增软件激活系统，未激活时“屏幕广播”入口锁定</span>
+    <span class="u-text">2026-12-27 · 启动强制激活：验证激活码后才能进入主界面并可使用全部功能</span>
     <a class="u-link" href="#changelog">查看更新记录 →</a>
     <button class="u-close" id="updateClose" aria-label="关闭更新提示" title="关闭">×</button>
   </div>
@@ -700,8 +700,8 @@
         </article>
         <article class="feature reveal">
           <span class="ico"><svg><use href="#i-shield"/></svg></span>
-          <h3>软件激活 <span class="badge badge-new">新增</span></h3>
-          <p>未激活时锁定“屏幕广播”入口；输入管理员发放的激活码，联网校验并绑定设备后解锁。</p>
+          <h3>软件激活 <span class="badge badge-new">更新</span></h3>
+          <p>未激活时主界面不显示，只显示激活窗口；输入有效激活码并联网验证通过后，才可使用全部功能。</p>
         </article>
         <article class="feature reveal">
           <span class="ico"><svg><use href="#i-board"/></svg></span>
@@ -870,6 +870,7 @@ python teacher_gui.py</pre>
             <tr><th>功能</th><th>状态</th><th>说明</th></tr>
           </thead>
           <tbody>
+            <tr><td>全部功能</td><td><span class="badge badge-new">需激活</span></td><td>首次启动必须输入有效激活码并通过联网验证，否则不显示主界面；每次启动都会在线验证</td></tr>
             <tr><td>学生发现与登录</td><td><span class="badge badge-ok">已实现</span></td><td>OONC / NANC / CANC 宣告与 LOGI 登录握手</td></tr>
             <tr><td>屏幕监视 / 连续观看 / 远程控制</td><td><span class="badge badge-ok">已实现</span></td><td>LANT/TNAL 缩略图、TCP/UMSP H.264、MCMD 键鼠输入</td></tr>
             <tr><td>远程命令</td><td><span class="badge badge-ok">已实现</span></td><td>COMD 事务与 MESS 上报：运行、打开、进程/窗口、电源</td></tr>
@@ -878,7 +879,7 @@ python teacher_gui.py</pre>
             <tr><td>抢答竞赛 / 问答</td><td><span class="badge badge-new">本轮新增</span></td><td>CResponse 事务：RPAN / RPAA / RPAR 与固定 GUID</td></tr>
             <tr><td>共享白板</td><td><span class="badge badge-local">本地实现</span></td><td>本地绘制、清空与保存；网络广播尚未接入</td></tr>
             <tr><td>考试 / 调查 / 文件分发 / 文件收集</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版按钮与菜单，协议尚未接入</td></tr>
-            <tr><td>屏幕广播</td><td><span class="badge badge-new">需激活</span></td><td>未激活时入口锁定；激活并联网校验成功后解锁入口（广播协议本身尚未实现）</td></tr>
+            <tr><td>屏幕广播</td><td><span class="badge badge-demo">界面演示</span></td><td>激活后才能进入主界面；屏幕广播协议本身尚未实现</td></tr>
             <tr><td>语音广播 / 网络影院 / 视频直播</td><td><span class="badge badge-demo">界面演示</span></td><td>保留原版入口，点击后提示未实现</td></tr>
           </tbody>
         </table>
@@ -900,9 +901,18 @@ python teacher_gui.py</pre>
       </div>
       <div class="changelog">
         <article class="log-item latest">
+          <span class="log-dot"><svg><use href="#i-lock"/></svg></span>
+          <div class="log-card">
+            <div class="log-head"><span class="badge badge-new">最新</span><span class="log-date">2026-12-27</span></div>
+            <h3>激活改为启动强制门禁：激活后可使用全部功能</h3>
+            <p>未激活时不再显示主界面，只显示软件激活窗口；关闭激活窗口会退出程序。输入有效激活码并通过联网验证后，主界面才会显示并解锁全部功能；每次启动都会重新验证。</p>
+            <div class="log-tags"><span class="log-tag">启动门禁</span><span class="log-tag">全部功能</span><span class="log-tag">强制激活</span></div>
+          </div>
+        </article>
+        <article class="log-item">
           <span class="log-dot"><svg><use href="#i-shield"/></svg></span>
           <div class="log-card">
-            <div class="log-head"><span class="badge badge-new">最新</span><span class="log-date">2026-12-26</span></div>
+            <div class="log-head"><span class="badge badge-ok">已上线</span><span class="log-date">2026-12-26</span></div>
             <h3>新增软件激活与“屏幕广播”门禁</h3>
             <p>部署了 HTTPS 激活后端和管理后台，支持批量生成激活码、绑定设备、停用/撤销与导出 CSV。客户端未激活或验证失败时，“屏幕广播”入口保持锁定；激活并联网验证成功后解锁该入口。</p>
             <div class="log-tags"><span class="log-tag">软件激活</span><span class="log-tag">屏幕广播门禁</span><span class="log-tag">管理后台</span></div>

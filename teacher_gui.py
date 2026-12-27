@@ -4520,6 +4520,8 @@ class TeacherGui:
         self.activation_queue = queue.Queue()
         self._activation_poll_id = None
         self._activation_refreshing = False
+        self._startup_gated = True
+        self._main_revealed = False
         # 可在设置中调整的黑屏参数
         self.lock_input = True
         self.blackscreen_timeout = 10
@@ -4543,6 +4545,7 @@ class TeacherGui:
         self._start_activation_verify()
         self._apply_activation_state()
         self._poll_activation_ui()
+        self.open_activation_window(startup_gate=True)
         self._poll_loop()
 
     # -------------------- 窗口 --------------------
@@ -5187,13 +5190,7 @@ class TeacherGui:
         self.append_event_now('提示：双击学生卡片打开屏幕监视，右键卡片可查看更多操作')
         self._refresh_time()
         self._refresh_students(force=True)
-        try:
-            self.root.deiconify()
-            self.root.update_idletasks()
-            self.root.lift()
-            self.root.focus_force()
-        except Exception:
-            pass
+        # 激活校验通过后才显示主窗口（_activation_success -> _reveal_main_window）。
 
     def _poll_loop(self):
         if self.closing:
@@ -7071,9 +7068,10 @@ class HelpWindow(tk.Toplevel):
   点击“打开日志目录”可直接打开。
 
 【软件激活】
-  标题栏右侧显示激活状态，点击可打开激活窗口。未激活时“屏幕广播”入口锁定；
-  激活后解锁屏幕广播入口，但屏幕广播协议本身仍按当前版本的实现情况为准。
-  激活服务器连接失败时，屏幕广播会保持禁用。
+  首次启动必须输入激活码并通过联网验证，验证成功后才显示主界面并可正常使用全部功能。
+  未激活、验证失败、网络不可用或激活被管理员撤销时，只显示激活窗口，主界面不可用；
+  关闭激活窗口会退出程序。每次启动都会在线验证。
+  当前版本的屏幕广播协议本身仍未实现，激活后点击屏幕广播仍会提示未实现。
 
 【免责声明】
   本项目为独立第三方研究项目，与极域 / Mythware 官方无隶属、合作、授权或背书关系；
@@ -7761,7 +7759,7 @@ TeacherGui.open_response_window = _gui_open_response_window
 TeacherGui._shutdown_response = _gui_shutdown_response
 
 
-# -------------------- 软件激活（后端激活 + 屏幕广播门禁） --------------------
+# -------------------- 软件激活（后端激活 + 启动强制门禁） --------------------
 # 后端地址可通过环境变量 JIYU_ACTIVATION_URL 覆盖（用于本地测试）。
 ACTIVATION_API_BASE = os.environ.get('JIYU_ACTIVATION_URL', 'https://47.114.45.64:8443').rstrip('/')
 ACTIVATION_APP_VERSION = '1.0.0'
@@ -8099,29 +8097,31 @@ class ActivationManager:
 
 
 class ActivationWindow(tk.Toplevel):
-    """软件激活窗口。激活后可解锁屏幕广播入口。"""
+    """软件激活窗口。输入有效激活码后才能进入主界面并使用全部功能。"""
 
-    def __init__(self, app):
+    def __init__(self, app, startup_gate=False):
         super().__init__(app.root)
         self.app = app
         self.closed = False
         self.busy = False
+        self.startup_gate = bool(startup_gate)
         self.manager = app.activation_manager
         self._pending = queue.Queue()
         self._poll_id = None
         self.configure(bg='#F0F0F0')
         self.title('软件激活 - ' + APP_TITLE)
         self.protocol('WM_DELETE_WINDOW', self.close)
-        try:
-            self.transient(app.root)
-        except Exception:
-            pass
+        if not self.startup_gate:
+            try:
+                self.transient(app.root)
+            except Exception:
+                pass
 
         header = tk.Frame(self, bg=C_WHITE)
         header.pack(fill='x')
         tk.Label(header, text='软件激活', bg=C_WHITE, fg='#2B4C6F',
                  font=FONTS.get('heading')).pack(side='left', padx=16, pady=10)
-        tk.Label(header, text='激活后解锁“屏幕广播”入口', bg=C_WHITE, fg='#8A8F96',
+        tk.Label(header, text='激活后可使用全部功能', bg=C_WHITE, fg='#8A8F96',
                  font=FONTS.get('small')).pack(side='left', pady=12)
         tk.Frame(self, bg='#DDDDDD', height=1).pack(fill='x')
 
@@ -8160,8 +8160,8 @@ class ActivationWindow(tk.Toplevel):
                                       font=FONTS.get('small'), anchor='w', justify='left',
                                       wraplength=540)
         self.message_label.pack(fill='x', padx=16, pady=(0, 4))
-        note = ('激活码由管理员提供，每台设备首次激活后会绑定。激活需要连接激活服务器；'
-                '屏幕广播协议本身仍按当前版本的实现情况为准。')
+        note = ('激活码由管理员提供，每台设备首次激活后会绑定。激活成功后自动进入主界面；'
+                '激活前无法使用主界面的任何功能。')
         tk.Label(self, text=note, bg='#F0F0F0', fg='#8A8F96', font=FONTS.get('small'),
                  anchor='w', justify='left', wraplength=540).pack(fill='x', padx=16, pady=(0, 8))
 
@@ -8177,8 +8177,8 @@ class ActivationWindow(tk.Toplevel):
                                       padx=14, pady=5, border_color='#C9D3DD',
                                       command=self._start_verify)
         self.verify_btn.pack(side='left', padx=(0, 8))
-        HoverButton(btns, text='关闭', font=FONTS.get('body'), bg='#F0F0F0',
-                    hover_bg='#E3EEF8', fg='#444444', padx=18, pady=5,
+        HoverButton(btns, text=('退出' if self.startup_gate else '关闭'), font=FONTS.get('body'),
+                    bg='#F0F0F0', hover_bg='#E3EEF8', fg='#444444', padx=18, pady=5,
                     border_color='#AEBBC8', command=self.close).pack(side='right')
 
         _center_window(self, app.root, 600, 420)
@@ -8198,7 +8198,7 @@ class ActivationWindow(tk.Toplevel):
         snap = self.manager.snapshot()
         state = snap['state']
         if state == 'activated':
-            text = '已激活 · 屏幕广播入口已解锁'
+            text = '已激活 · 全部功能已解锁'
             color = '#1B7F4B'
         elif state in ('verifying', 'unverified'):
             text = '正在验证激活状态…'
@@ -8210,7 +8210,7 @@ class ActivationWindow(tk.Toplevel):
             text = '激活未通过'
             color = '#B33A34'
         else:
-            text = '未激活 · 屏幕广播入口已锁定'
+            text = '未激活 · 请先输入激活码'
             color = '#B26A00'
         self.status_label.configure(text=text, fg=color)
         msg = snap.get('message') or ''
@@ -8248,8 +8248,8 @@ class ActivationWindow(tk.Toplevel):
         if result.get('ok'):
             self.key_var.set('')
             self._refresh_from_manager()
-            self.app._apply_activation_state()
-            self.message_label.configure(text='激活成功，屏幕广播入口已解锁。', fg='#2E7D4F')
+            self.message_label.configure(text='激活成功，正在进入主界面…', fg='#2E7D4F')
+            self.app._activation_success()
         else:
             self._refresh_from_manager()
             self.message_label.configure(text=result.get('message') or '激活失败', fg='#B33A34')
@@ -8284,11 +8284,16 @@ class ActivationWindow(tk.Toplevel):
             return
         self._set_busy(False)
         self._refresh_from_manager()
-        self.app._apply_activation_state()
+        if self.manager.feature_enabled(ACTIVATION_FEATURE_SCREEN):
+            self.app._activation_success()
+        else:
+            self.app._apply_activation_state()
 
     def close(self):
         if self.closed:
             return
+        should_exit = (bool(getattr(self.app, '_startup_gated', False))
+                       and not self.manager.feature_enabled(ACTIVATION_FEATURE_SCREEN))
         self.closed = True
         try:
             if self._poll_id is not None:
@@ -8301,6 +8306,11 @@ class ActivationWindow(tk.Toplevel):
             pass
         if getattr(self.app, 'activation_window', None) is self:
             self.app.activation_window = None
+        if should_exit:
+            try:
+                self.app.close()
+            except Exception:
+                pass
 
 
 # -------------------- 接入 TeacherGui --------------------
@@ -8363,7 +8373,10 @@ def _gui_poll_activation_ui(self):
                             self.append_event_now(text)
                         except Exception:
                             pass
-                self._apply_activation_state()
+                if snap and snap.get('verified') and getattr(self, '_startup_gated', True):
+                    self._activation_success()
+                else:
+                    self._apply_activation_state()
     except queue.Empty:
         pass
     except Exception:
@@ -8374,7 +8387,37 @@ def _gui_poll_activation_ui(self):
         pass
 
 
-def _gui_open_activation_window(self):
+def _gui_reveal_main_window(self):
+    if getattr(self, 'closing', False):
+        return
+    try:
+        self.root.deiconify()
+        self.root.update_idletasks()
+        self.root.lift()
+        self.root.focus_force()
+        self._main_revealed = True
+    except Exception:
+        pass
+
+
+def _gui_activation_success(self):
+    """激活成功：关闭激活窗口，显示主界面并解锁全部功能。"""
+    self._startup_gated = False
+    win = getattr(self, 'activation_window', None)
+    if win is not None:
+        try:
+            win.close()
+        except Exception:
+            self.activation_window = None
+    self._apply_activation_state()
+    self._reveal_main_window()
+    try:
+        self.append_event_now('激活成功，已进入主界面')
+    except Exception:
+        pass
+
+
+def _gui_open_activation_window(self, startup_gate=False):
     if getattr(self, 'activation_window', None) is not None:
         try:
             self.activation_window.lift()
@@ -8383,7 +8426,7 @@ def _gui_open_activation_window(self):
             return
         except Exception:
             self.activation_window = None
-    self.activation_window = ActivationWindow(self)
+    self.activation_window = ActivationWindow(self, startup_gate=startup_gate)
 
 
 def _gui_action_broadcast(self):
@@ -8399,6 +8442,8 @@ TeacherGui._start_activation_verify = _gui_start_activation_verify
 TeacherGui._poll_activation_ui = _gui_poll_activation_ui
 TeacherGui.open_activation_window = _gui_open_activation_window
 TeacherGui.action_broadcast = _gui_action_broadcast
+TeacherGui._reveal_main_window = _gui_reveal_main_window
+TeacherGui._activation_success = _gui_activation_success
 
 
 def main():
