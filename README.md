@@ -62,7 +62,7 @@
 
 Windows 用户可下载随项目发布的 Python 3.9.11 安装包（自带 Tkinter）：
 
-- 下载地址：[Releases](https://github.com/win363639-ui/jiyuteachergui/releases) 中的 `python-3.9.11.exe`
+- 本地分发目录中的 `downloads/python-3.9.11.exe`；GitHub Pages 页面使用 [Releases](https://github.com/win363639-ui/jiyuteachergui/releases) 中的同名附件
 - 安装时请勾选 **Add python.exe to PATH**
 - macOS / Linux 需自行准备带 Tkinter 的 Python 3.9+
 
@@ -124,7 +124,7 @@ python teacher_gui.py --demo
 - GitHub Pages：<https://win363639-ui.github.io/jiyuteachergui/>
 - 仓库地址：<https://github.com/win363639-ui/jiyuteachergui>
 
-页面中的 Python 下载按钮使用 Releases 直链，不跳转至 python.org 官网。首次部署或发布新版本时，需要在 Releases 中上传 `python-3.9.11.exe` 附件。
+本地打开页面时，Python 下载按钮直接下载项目文件夹里的 `downloads/python-3.9.11.exe`；部署到 GitHub Pages（或自定义公网域名）时会自动切换为 Releases 直链。首次部署或发布新版本时，需要在 Releases 中上传 `python-3.9.11.exe` 附件。
 
 ## 开发与验证环境
 

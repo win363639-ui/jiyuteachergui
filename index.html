@@ -777,12 +777,12 @@
           <span class="py-mark" aria-hidden="true">Py</span>
           <div>
             <h3>需要 Python？直接下载本地安装包</h3>
-            <p>Windows 安装包由 GitHub Releases 提供直链，点击按钮即可直接下载，<strong>不跳转官方网站</strong>。安装时请勾选 <span class="mono">Add python.exe to PATH</span>；该安装包自带 Tkinter，可直接运行本图形界面。</p>
-            <p class="py-file">python-3.9.11.exe · 26.7 MB · Windows 安装包 · GitHub Releases 直链 · <span title="SHA-256: 28c7a2b0d8c0634ce2c00ea76471873a85a1ebaf08cae1b4a431abbbbe94ca9e">SHA-256 28c7a2b0…4ca9e</span></p>
+            <p>本地访问页面时直接从项目文件夹的 <span class="mono">downloads/python-3.9.11.exe</span> 下载；部署到 GitHub Pages 后会切换为 Releases 直链。点击按钮即可下载，<strong>不跳转官方网站</strong>。安装时请勾选 <span class="mono">Add python.exe to PATH</span>；该安装包自带 Tkinter，可直接运行本图形界面。</p>
+            <p class="py-file">python-3.9.11.exe · 26.7 MB · Windows 安装包 · 本地文件 / GitHub Pages 使用 Releases 直链 · <span title="SHA-256: 28c7a2b0d8c0634ce2c00ea76471873a85a1ebaf08cae1b4a431abbbbe94ca9e">SHA-256 28c7a2b0…4ca9e</span></p>
           </div>
         </div>
         <div class="python-dl-actions">
-          <a class="btn btn-primary btn-sm" class="btn btn-primary btn-sm python-dl-link" href="https://github.com/win363639-ui/jiyuteachergui/releases/latest/download/python-3.9.11.exe" download="python-3.9.11.exe"><svg><use href="#i-download"/></svg>直接下载 Python 3.9.11</a>
+          <a class="btn btn-primary btn-sm" class="btn btn-primary btn-sm python-dl-link" href="downloads/python-3.9.11.exe" download="python-3.9.11.exe"><svg><use href="#i-download"/></svg>直接下载 Python 3.9.11</a>
           <span class="py-local-tag"><svg><use href="#i-check"/></svg>本地直链</span>
         </div>
       </div>
@@ -1007,16 +1007,16 @@ python teacher_gui.py</pre>
         <div>
           <div class="kicker">Download</div>
           <h2>下载并开始使用</h2>
-          <p>完整包包含主程序、依赖安装脚本、启动脚本、说明文档与开源许可；Python 安装包通过上方按钮（GitHub Releases 直链）单独下载。</p>
+          <p>完整包包含主程序、依赖安装脚本、启动脚本、说明文档与开源许可；Python 安装包通过上方按钮单独下载：本地打开时使用同目录文件，GitHub Pages 上使用 Releases 直链。</p>
           <div class="download-actions">
             <a class="btn btn-white btn-lg" href="JiYuTeacherGUI.zip" download><svg><use href="#i-download"/></svg>下载完整包 .zip</a>
             <a class="btn btn-outline-light btn-lg" href="teacher_gui.py" download><svg><use href="#i-file"/></svg>仅下载主程序</a>
           </div>
         </div>
         <div class="file-list">
-          <a class="file-row python-dl-link" href="https://github.com/win363639-ui/jiyuteachergui/releases/latest/download/python-3.9.11.exe" download="python-3.9.11.exe">
+          <a class="file-row python-dl-link" href="downloads/python-3.9.11.exe" download="python-3.9.11.exe">
             <span class="fico"><svg><use href="#i-python"/></svg></span>
-            <span class="fmeta"><b>python-3.9.11.exe</b><span>Python 3.9.11 Windows 安装包 · 26.7 MB · Releases 直链</span></span>
+            <span class="fmeta"><b>python-3.9.11.exe</b><span>Python 3.9.11 Windows 安装包 · 26.7 MB · 本地文件 / Pages 使用 Releases</span></span>
             <span class="dl">下载<svg><use href="#i-download"/></svg></span>
           </a>
           <a class="file-row" href="teacher_gui.py" download>
@@ -1213,8 +1213,9 @@ python teacher_gui.py</pre>
     if (e.key === 'Escape' && lightbox.classList.contains('open')) closeLightbox();
   });
 
-  // GitHub Pages: rewrite the Python installer links to this repo's Release asset.
-  // Repository files must stay below 25 MB, so the 26.7 MB installer lives in Releases.
+  // Local page: keep the installer link relative to the page (downloads/python-3.9.11.exe).
+  // Public hosting (GitHub Pages / custom domain): use the Release asset, since repo files
+  // must stay below 25 MB and the 26.7 MB installer cannot be committed to the code tree.
   (function () {
     var PYTHON_RELEASE_FILE = 'python-3.9.11.exe';
     // New repository: https://github.com/win363639-ui/jiyuteachergui
@@ -1223,6 +1224,17 @@ python teacher_gui.py</pre>
     var PYTHON_RELEASE_URL_OVERRIDE = 'https://github.com/win363639-ui/jiyuteachergui/releases/latest/download/python-3.9.11.exe';
     var links = document.querySelectorAll('a.python-dl-link');
     if (!links.length) return;
+    function isLocalHost(host) {
+      if (!host) return true;
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+      if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)) return true;
+      if (/\.local$/i.test(host)) return true;
+      return false;
+    }
+    if (window.location.protocol === 'file:' || isLocalHost(window.location.hostname)) {
+      // Local file or LAN server: use the installer shipped beside this page.
+      return;
+    }
     var url = PYTHON_RELEASE_URL_OVERRIDE;
     if (!url) {
       var match = window.location.hostname.match(/^([^.]+)\.github\.io$/i);

@@ -113,7 +113,7 @@ https://win363639-ui.github.io/jiyuteachergui/
 var PYTHON_RELEASE_URL_OVERRIDE = 'https://github.com/win363639-ui/jiyuteachergui/releases/latest/download/python-3.9.11.exe';
 ```
 
-因此即使在自定义域名、本地打开页面，Python 按钮也会使用这个地址。请确保新仓库的 Release 已发布，并且附件名保持为 `python-3.9.11.exe`；否则链接会返回 404。
+本地打开页面时会保留相对地址 `downloads/python-3.9.11.exe`，直接使用本地安装包；部署到 GitHub Pages 或自定义公网域名后才会切换到 Release 地址。请确保公网部署时 Release 已发布，并且附件名保持为 `python-3.9.11.exe`；否则公网下载会返回 404。
 
 ## 注意
 
